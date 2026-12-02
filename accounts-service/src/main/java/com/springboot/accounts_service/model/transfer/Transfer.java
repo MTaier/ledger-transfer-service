@@ -3,9 +3,12 @@ package com.springboot.accounts_service.model.transfer;
 import jakarta.persistence.*;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.UUID;
 
 @Entity(name = "Transfer")
 @Table(name = "transfers")
@@ -15,7 +18,10 @@ public class Transfer {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    private String idempotencyKey;
+    @JdbcTypeCode(SqlTypes.VARCHAR)
+    private UUID idempotencyKey;
+
+    private String requestHash;
 
     @NotNull
     @Column(name = "from_account_id")
@@ -40,20 +46,30 @@ public class Transfer {
     protected Transfer() {
     }
 
-    public Transfer(Long fromAccountId, Long toAccountId, BigDecimal amount, TransferStatus status) {
+    public Transfer(Long fromAccountId, Long toAccountId, BigDecimal amount, TransferStatus status, UUID idempotencyKey, String requestHash) {
         this.fromAccountId = fromAccountId;
         this.toAccountId = toAccountId;
         this.amount = amount;
         this.status = status;
+        this.idempotencyKey = idempotencyKey;
+        this.requestHash = requestHash;
         this.createdAt = LocalDateTime.now();
+    }
+
+    public Transfer(Long fromAccountId, Long toAccountId, BigDecimal amount, TransferStatus status) {
+        this(fromAccountId, toAccountId, amount, status, null, null);
     }
 
     public Long getId() {
         return id;
     }
 
-    public String getIdempotencyKey() {
+    public UUID getIdempotencyKey() {
         return idempotencyKey;
+    }
+
+    public String getRequestHash() {
+        return requestHash;
     }
 
     public Long getFromAccountId() {
