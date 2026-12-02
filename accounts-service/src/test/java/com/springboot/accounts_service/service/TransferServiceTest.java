@@ -27,6 +27,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.math.BigDecimal;
 import java.util.Optional;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -35,6 +36,9 @@ import static org.mockito.Mockito.*;
 
 @ExtendWith(MockitoExtension .class)
 public class TransferServiceTest {
+
+    private static final UUID IDEMPOTENCY_KEY = UUID.fromString("3f2b8c1e-7a4d-4e5f-9b6a-1c2d3e4f5a6b");
+    private static final String REQUEST_HASH = "a".repeat(64);
 
     @Mock
     private TransferRepository transferRepository;
@@ -54,7 +58,7 @@ public class TransferServiceTest {
 
         TransferEntry transfer = new TransferEntry(1L, 1L, new BigDecimal("100.00"));
 
-        assertThatThrownBy(() -> transferService.createTransfer(transfer))
+        assertThatThrownBy(() -> transferService.createTransfer(IDEMPOTENCY_KEY, transfer, REQUEST_HASH))
                 .isInstanceOf(SameAccountTransferException.class);
 
         verify(transferRepository, never()).save(any(Transfer.class));
@@ -71,7 +75,7 @@ public class TransferServiceTest {
         when(accountRepository.findCustomerByIdForUpdate(1L)).thenReturn(Optional.empty());
         when(accountRepository.findCustomerByIdForUpdate(2L)).thenReturn(Optional.of(destinationAccount));
 
-        assertThatThrownBy(() -> transferService.createTransfer(transfer))
+        assertThatThrownBy(() -> transferService.createTransfer(IDEMPOTENCY_KEY, transfer, REQUEST_HASH))
                 .isInstanceOf(AccountNotFoundException.class);
 
         verify(transferRepository, never()).save(any(Transfer.class));
@@ -90,7 +94,7 @@ public class TransferServiceTest {
         when(accountRepository.findCustomerByIdForUpdate(1L)).thenReturn(Optional.of(sourceAccount));
         when(accountRepository.findCustomerByIdForUpdate(2L)).thenReturn(Optional.of(destinationAccount));
 
-        assertThatThrownBy(() -> transferService.createTransfer(transfer))
+        assertThatThrownBy(() -> transferService.createTransfer(IDEMPOTENCY_KEY, transfer, REQUEST_HASH))
                 .isInstanceOf(InactiveAccountException.class)
                 .hasMessage("Destination account is inactive or blocked.");
 
@@ -111,7 +115,7 @@ public class TransferServiceTest {
 
         when(ledgerEntryRepository.calculateBalanceByAccountId(1L)).thenReturn(new BigDecimal("50.00"));
 
-        assertThatThrownBy(() -> transferService.createTransfer(transfer))
+        assertThatThrownBy(() -> transferService.createTransfer(IDEMPOTENCY_KEY, transfer, REQUEST_HASH))
                 .isInstanceOf(InsufficientBalanceException.class);
 
         verify(transferRepository, never()).save(any(Transfer.class));
@@ -133,12 +137,14 @@ public class TransferServiceTest {
 
         when(transferRepository.save(any(Transfer.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
-        var result = transferService.createTransfer(transfer);
+        var result = transferService.createTransfer(IDEMPOTENCY_KEY, transfer, REQUEST_HASH);
 
         assertThat(result.getFromAccountId()).isEqualTo(1L);
         assertThat(result.getToAccountId()).isEqualTo(2L);
         assertThat(result.getAmount()).isEqualByComparingTo("100.00");
         assertThat(result.getStatus()).isEqualTo(TransferStatus.COMPLETED);
+        assertThat(result.getIdempotencyKey()).isEqualTo(IDEMPOTENCY_KEY);
+        assertThat(result.getRequestHash()).isEqualTo(REQUEST_HASH);
 
         verify(transferRepository).save(any(Transfer.class));
 
@@ -168,7 +174,7 @@ public class TransferServiceTest {
         when(accountRepository.findCustomerByIdForUpdate(1L)).thenReturn(Optional.of(sourceAccount));
         when(accountRepository.findCustomerByIdForUpdate(999999L)).thenReturn(Optional.empty());
 
-        assertThatThrownBy(() -> transferService.createTransfer(transfer))
+        assertThatThrownBy(() -> transferService.createTransfer(IDEMPOTENCY_KEY, transfer, REQUEST_HASH))
                 .isInstanceOf(AccountNotFoundException.class);
 
         verify(transferRepository, never()).save(any(Transfer.class));
@@ -187,7 +193,7 @@ public class TransferServiceTest {
         when(accountRepository.findCustomerByIdForUpdate(1L)).thenReturn(Optional.of(sourceAccount));
         when(accountRepository.findCustomerByIdForUpdate(2L)).thenReturn(Optional.of(destinationAccount));
 
-        assertThatThrownBy(() -> transferService.createTransfer(transfer))
+        assertThatThrownBy(() -> transferService.createTransfer(IDEMPOTENCY_KEY, transfer, REQUEST_HASH))
                 .isInstanceOf(InactiveAccountException.class)
                 .hasMessage("Source account is inactive or blocked.");
 
@@ -210,7 +216,7 @@ public class TransferServiceTest {
 
         when(transferRepository.save(any(Transfer.class))).thenAnswer(invocation -> invocation.getArgument(0));
 
-        var result = transferService.createTransfer(transfer);
+        var result = transferService.createTransfer(IDEMPOTENCY_KEY, transfer, REQUEST_HASH);
 
         assertThat(result.getFromAccountId()).isEqualTo(1L);
         assertThat(result.getToAccountId()).isEqualTo(2L);
@@ -245,7 +251,7 @@ public class TransferServiceTest {
         when(accountRepository.findCustomerByIdForUpdate(99L)).thenReturn(Optional.empty());
         when(accountRepository.findCustomerByIdForUpdate(2L)).thenReturn(Optional.of(destinationAccount));
 
-        assertThatThrownBy(() -> transferService.createTransfer(transfer))
+        assertThatThrownBy(() -> transferService.createTransfer(IDEMPOTENCY_KEY, transfer, REQUEST_HASH))
                 .isInstanceOf(AccountNotFoundException.class)
                 .hasMessage("Source account not found.");
 
@@ -263,7 +269,7 @@ public class TransferServiceTest {
         when(accountRepository.findCustomerByIdForUpdate(1L)).thenReturn(Optional.of(sourceAccount));
         when(accountRepository.findCustomerByIdForUpdate(99L)).thenReturn(Optional.empty());
 
-        assertThatThrownBy(() -> transferService.createTransfer(transfer))
+        assertThatThrownBy(() -> transferService.createTransfer(IDEMPOTENCY_KEY, transfer, REQUEST_HASH))
                 .isInstanceOf(AccountNotFoundException.class)
                 .hasMessage("Destination account not found.");
 

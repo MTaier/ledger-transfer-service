@@ -19,6 +19,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.util.UUID;
 
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -49,6 +50,7 @@ public class TransferControllerTest {
         deposit(source.getId(), "100.00");
 
        mockMvc.perform(post("/transfers")
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                             {"fromAccountId": %d, "toAccountId": %d, "amount": 50.00}
@@ -70,6 +72,7 @@ public class TransferControllerTest {
         deposit(source.getId(), "100.00");
 
         mockMvc.perform(post("/transfers")
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                             {"fromAccountId": %d, "toAccountId": %d, "amount": 50.00}
@@ -92,6 +95,7 @@ public class TransferControllerTest {
         var source = accountRepository.save(new Account("Jane Doe", "12345678909"));
 
         mockMvc.perform(post("/transfers")
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
                     .contentType(MediaType.APPLICATION_JSON)
                     .content("""
                             {"fromAccountId": %d, "toAccountId": %d, "amount": 50.00}
@@ -108,6 +112,7 @@ public class TransferControllerTest {
         var source = accountRepository.save(new Account("Jane Doe", "12345678909"));
 
         mockMvc.perform(post("/transfers")
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""
                             {"fromAccountId": %d, "toAccountId": %d, "amount": 50.00}
@@ -124,6 +129,7 @@ public class TransferControllerTest {
         var source = accountRepository.save(new Account("Jane Doe", "12345678909"));
 
         mockMvc.perform(post("/transfers")
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""
                             {"fromAccountId": %d, "toAccountId": 999999, "amount": 50.00}
@@ -140,6 +146,7 @@ public class TransferControllerTest {
         var source = accountRepository.save(new Account("Jane Doe", "12345678909"));
 
         mockMvc.perform(post("/transfers")
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""
                             {"fromAccountId": %d, "toAccountId": %d, "amount": 50.000}
@@ -186,6 +193,7 @@ public class TransferControllerTest {
         accountRepository.save(source);
 
         mockMvc.perform(post("/transfers")
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""
                             {"fromAccountId": %d, "toAccountId": %d, "amount": 50.00}
@@ -205,6 +213,7 @@ public class TransferControllerTest {
         accountRepository.save(source);
 
         mockMvc.perform(post("/transfers")
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                             {"fromAccountId": %d, "toAccountId": %d, "amount": 50.00}
@@ -224,6 +233,7 @@ public class TransferControllerTest {
         accountRepository.save(account);
 
         mockMvc.perform(post("/transfers")
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                             {"fromAccountId": %d, "toAccountId": %d, "amount": 50.00}
@@ -243,6 +253,7 @@ public class TransferControllerTest {
         accountRepository.save(account);
 
         mockMvc.perform(post("/transfers")
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                             {"fromAccountId": %d, "toAccountId": %d, "amount": 50.00}
@@ -259,6 +270,7 @@ public class TransferControllerTest {
         var destination = accountRepository.save(new Account("John Doe", "88461276094"));
 
         mockMvc.perform(post("/transfers")
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                             {"fromAccountId": %d, "toAccountId": %d, "amount": 50.00}
@@ -275,6 +287,7 @@ public class TransferControllerTest {
         var source = accountRepository.save(new Account("Jane Doe", "12345678909"));
 
         mockMvc.perform(post("/transfers")
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                             {"fromAccountId": %d, "toAccountId": %d, "amount": 50.00}
@@ -282,6 +295,33 @@ public class TransferControllerTest {
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.title").value("Account not found"))
                 .andExpect(jsonPath("$.detail").value("Destination account not found."));
+    }
+
+    @Test
+    @DisplayName("POST /transfers returns 400 Missing required header when Idempotency-Key is absent")
+    void shouldRejectTransferWithoutIdempotencyKey() throws Exception {
+        mockMvc.perform(post("/transfers")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                            {"fromAccountId": 1, "toAccountId": 2, "amount": 50.00}
+                            """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.title").value("Missing required header"))
+                .andExpect(jsonPath("$.detail").value("The required header 'Idempotency-Key' is missing."));
+    }
+
+    @Test
+    @DisplayName("POST /transfers returns 400 Invalid Idempotency-Key when the header is not a UUID")
+    void shouldRejectTransferWithInvalidIdempotencyKey() throws Exception {
+        mockMvc.perform(post("/transfers")
+                        .header("Idempotency-Key", "not-a-uuid")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                            {"fromAccountId": 1, "toAccountId": 2, "amount": 50.00}
+                            """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.title").value("Invalid Idempotency-Key"))
+                .andExpect(jsonPath("$.detail").value("The header 'Idempotency-Key' must contain a valid UUID."));
     }
 
     private void deposit(Long accountId, String amount) throws Exception {

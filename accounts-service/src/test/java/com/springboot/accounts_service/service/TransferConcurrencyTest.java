@@ -24,6 +24,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -76,7 +77,9 @@ class TransferConcurrencyTest {
                 try {
                     startGate.await();
                     transferService.createTransfer(
-                            new TransferEntry(source.getId(), destination.getId(), new BigDecimal("10.00")));
+                            UUID.randomUUID(),
+                            new TransferEntry(source.getId(), destination.getId(), new BigDecimal("10.00")),
+                            "a".repeat(64));
                     completed.incrementAndGet();
                 } catch (InsufficientBalanceException e) {
                     rejected.incrementAndGet();
@@ -136,7 +139,7 @@ class TransferConcurrencyTest {
             executor.submit(() -> {
                 try {
                     startGate.await();
-                    transferService.createTransfer(new TransferEntry(from, to, new BigDecimal("10.00")));
+                    transferService.createTransfer(UUID.randomUUID(), new TransferEntry(from, to, new BigDecimal("10.00")), "a".repeat(64));
                     completed.incrementAndGet();
                 } catch (Throwable e) {
                     unexpectedErrors.add(e);

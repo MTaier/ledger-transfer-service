@@ -117,6 +117,7 @@ class FlywayMigrationTest {
         assertThat(columns).containsExactlyInAnyOrder(
                "id",
                "idempotency_key",
+               "request_hash",
                "from_account_id",
                "to_account_id",
                "amount",

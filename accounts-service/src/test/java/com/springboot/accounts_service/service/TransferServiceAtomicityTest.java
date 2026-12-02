@@ -20,6 +20,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 
 import java.math.BigDecimal;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -66,7 +67,7 @@ public class TransferServiceAtomicityTest {
 
         var request = new TransferEntry(payer.getId(), receiver.getId(), new BigDecimal("100.00"));
 
-        assertThatThrownBy(() -> transferService.createTransfer(request))
+        assertThatThrownBy(() -> transferService.createTransfer(UUID.randomUUID(), request, "a".repeat(64)))
                 .hasMessage("Simulated failure");
 
         assertThat(transferRepository.count()).isEqualTo(1);

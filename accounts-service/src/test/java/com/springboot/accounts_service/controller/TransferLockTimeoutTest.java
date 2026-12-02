@@ -23,6 +23,7 @@ import java.math.BigDecimal;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -91,6 +92,7 @@ class TransferLockTimeoutTest {
             assertThat(lockAcquired.await(10, TimeUnit.SECONDS)).as("lock acquired by the holder").isTrue();
 
             mockMvc.perform(post("/transfers")
+                        .header("Idempotency-Key", UUID.randomUUID().toString())
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("""
                                 {"fromAccountId": %d, "toAccountId": %d, "amount": 50.00}
