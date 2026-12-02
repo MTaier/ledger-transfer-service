@@ -22,6 +22,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.Optional;
+import java.util.UUID;
 
 @Service
 public class TransferService {
@@ -37,7 +38,7 @@ public class TransferService {
     }
 
     @Transactional
-    public Transfer createTransfer(TransferEntry data) {
+    public Transfer createTransfer(UUID idempotencyKey, TransferEntry data, String requestHash) {
 
         if (data.toAccountId().equals(data.fromAccountId())) {
             throw new SameAccountTransferException();
@@ -74,7 +75,7 @@ public class TransferService {
             throw new InsufficientBalanceException();
         }
 
-        var transfer = transferRepository.save(new Transfer(data.fromAccountId(), data.toAccountId(), data.amount(), TransferStatus.COMPLETED));
+        var transfer = transferRepository.save(new Transfer(data.fromAccountId(), data.toAccountId(), data.amount(), TransferStatus.COMPLETED, idempotencyKey, requestHash));
 
         ledgerEntryRepository.save(new LedgerEntry(transfer.getId(), transfer.getFromAccountId(), LedgerEntryDirection.DEBIT, transfer.getAmount()));
         ledgerEntryRepository.save(new LedgerEntry(transfer.getId(), transfer.getToAccountId(), LedgerEntryDirection.CREDIT, transfer.getAmount()));

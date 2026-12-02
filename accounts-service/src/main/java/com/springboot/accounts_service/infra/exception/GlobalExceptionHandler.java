@@ -1,6 +1,7 @@
 package com.springboot.accounts_service.infra.exception;
 
 import com.springboot.accounts_service.model.account.exception.*;
+import com.springboot.accounts_service.model.transfer.exception.IdempotencyKeyConflictException;
 import com.springboot.accounts_service.model.transfer.exception.InsufficientBalanceException;
 import com.springboot.accounts_service.model.transfer.exception.SameAccountTransferException;
 import com.springboot.accounts_service.model.transfer.exception.TransferNotFoundException;
@@ -8,9 +9,11 @@ import org.springframework.dao.PessimisticLockingFailureException;
 import org.springframework.http.*;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.context.request.WebRequest;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 
 import java.util.HashMap;
@@ -65,6 +68,44 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
     public ProblemDetail handleInactiveAccount(InactiveAccountException ex) {
         var problem = ProblemDetail.forStatusAndDetail(HttpStatus.UNPROCESSABLE_CONTENT, ex.getMessage());
         problem.setTitle("Account not active");
+        return problem;
+    }
+
+    @ExceptionHandler(IdempotencyKeyConflictException.class)
+    public ProblemDetail handleIdempotencyKeyConflict(IdempotencyKeyConflictException ex) {
+        var problem = ProblemDetail.forStatusAndDetail(HttpStatus.UNPROCESSABLE_CONTENT, ex.getMessage());
+        problem.setTitle("Idempotency-Key reused");
+        return problem;
+    }
+
+    @ExceptionHandler(MissingRequestHeaderException.class)
+    public ProblemDetail handleMissingRequestHeader(MissingRequestHeaderException ex) {
+        var problem = ProblemDetail.forStatusAndDetail(
+                HttpStatus.BAD_REQUEST,
+                "The required header '%s' is missing.".formatted(ex.getHeaderName())
+        );
+        problem.setTitle("Missing required header");
+        return problem;
+    }
+
+    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
+    public ProblemDetail handleTypeMismatchException(MethodArgumentTypeMismatchException ex) {
+        if ("Idempotency-Key".equals(ex.getName())) {
+            var problem = ProblemDetail.forStatusAndDetail(
+                    HttpStatus.BAD_REQUEST,
+                    "The header 'Idempotency-Key' must contain a valid UUID."
+            );
+
+            problem.setTitle("Invalid Idempotency-Key");
+            return problem;
+        }
+
+        var problem = ProblemDetail.forStatusAndDetail(
+                HttpStatus.BAD_REQUEST,
+                "The request contains an invalid parameter."
+        );
+
+        problem.setTitle("Invalid request parameter");
         return problem;
     }
 
