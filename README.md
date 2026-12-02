@@ -4,7 +4,7 @@
 
 API de conta digital em Java e Spring Boot, construída para praticar os problemas reais de um sistema financeiro: ledger de lançamentos, transferências atômicas, concorrência, idempotência e eventos com outbox e Kafka.
 
-> **Status:** em desenvolvimento. Contas, ledger, transferências atômicas com todas as regras de negócio, depósitos pela conta caixa, consulta de saldo e transferências concorrentes com lock pessimista estão prontos e testados. Idempotência e eventos são as próximas etapas (veja o [roadmap](#roadmap)).
+> **Status:** em desenvolvimento. Contas, ledger, transferências atômicas com todas as regras de negócio, depósitos pela conta caixa, consulta de saldo, transferências concorrentes com lock pessimista e transferências idempotentes com o header `Idempotency-Key` estão prontos e testados. Eventos são a próxima etapa (veja o [roadmap](#roadmap)).
 
 ## Stack
 
@@ -14,7 +14,7 @@ API de conta digital em Java e Spring Boot, construída para praticar os problem
 | Framework | Spring Boot 4.1 (Web MVC, Data JPA, Validation, Security, Actuator) |
 | Banco de dados | MySQL 8.4 (InnoDB) |
 | Migrations | Flyway |
-| Cache | Redis 7 (reservado para a idempotência) |
+| Cache | Redis 7 (atalho da idempotência) |
 | Testes | JUnit 5, Mockito, AssertJ, MockMvc e Testcontainers |
 | Build e CI | Maven Wrapper e GitHub Actions |
 
@@ -71,9 +71,11 @@ Os testes em `src/test` espelham os mesmos pacotes.
 
 A API sobe em `http://localhost:8081`. O Flyway cria as tabelas na primeira execução.
 
+O endereço do Redis vem de `REDIS_HOST` e `REDIS_PORT`. Elas são opcionais: sem elas, a aplicação usa `localhost:6379`, que é o Redis do compose. Para conferir se a aplicação está no ar e conectada ao banco, abra `http://localhost:8081/actuator/health`; o status deve ser `UP`. O Redis fica de fora desse status de propósito (veja [Idempotência com o Redis fora do ar](#decisões-de-projeto)); para conferir o Redis, use `docker exec app_redis redis-cli ping`, que responde `PONG`.
+
 ## Testes
 
-Os testes de integração usam Testcontainers, que sobe um MySQL 8.4 descartável. Basta ter o Docker rodando; não é preciso subir o compose nem definir variáveis.
+Os testes de integração usam Testcontainers, que sobe um MySQL 8.4 e um Redis 7 descartáveis. Basta ter o Docker rodando; não é preciso subir o compose nem definir variáveis.
 
 ```bash
 cd accounts-service
@@ -82,13 +84,16 @@ cd accounts-service
 
 | Tipo | O que cobre |
 | --- | --- |
-| Unitário | Validação e normalização de CPF; validação do valor da transferência e do depósito nos DTOs; regras dos services (contas, saldo, transferências e depósitos) com os repositories simulados |
+| Unitário | Validação e normalização de CPF; leitura do endereço do Redis pelas variáveis de ambiente, com o Redis do compose como padrão; validação do valor da transferência e do depósito nos DTOs; regras dos services (contas, saldo, transferências e depósitos) com os repositories simulados |
+| Integração (Redis) | Leitura e gravação num Redis real, criado pelo Testcontainers; o Redis fora do status geral do health |
 | Integração (banco) | Estrutura das tabelas após as migrations (chaves únicas, FKs e CHECKs, incluindo o tipo de conta e a conta caixa criada pela migration); operações dos repositories; cálculo do saldo pelo ledger |
 | Integração (atomicidade) | Uma falha simulada no meio da transferência não deixa transferência nem lançamento gravados |
 | Integração (concorrência) | 50 transferências simultâneas de 10,00 a partir de uma conta com 100,00: exatamente 10 concluídas, 40 recusadas por saldo insuficiente, origem com 0 e destino com 100; e 50 transferências cruzadas (A para B e B para A) ao mesmo tempo, todas concluídas sem deadlock e com os saldos iguais aos iniciais |
 | Integração (locks) | As travas que o MySQL registra durante a busca com `FOR UPDATE`: só a linha da conta quando ela existe, e um gap lock quando não existe |
+| Integração (idempotência) | Chave nova cria a transferência e grava a chave no banco e no Redis com 24 h de expiração; a repetição com o mesmo corpo (inclusive `50` no lugar de `50.00`) devolve a mesma transferência e o saldo muda uma vez só; a mesma chave com outro corpo responde `422`; 20 requisições simultâneas com a mesma chave criam uma única transferência e todas recebem o mesmo id |
+| Integração (Redis fora do ar) | Com o Redis simulado sempre falhando, a repetição continua devolvendo a mesma transferência e o corpo diferente continua dando `422`, tudo pelo banco |
 | Integração (timeout do lock) | Com a conta de origem trancada por outra transação, a transferência pela API desiste depois do tempo máximo e responde `409`, sem gravar nada |
-| Integração (API) | Endpoints de ponta a ponta, incluindo saldos após a transferência e o depósito, a conta caixa escondida e, para cada regra, o status, o title e o detail do erro |
+| Integração (API) | Endpoints de ponta a ponta, incluindo saldos após a transferência e o depósito, a conta caixa escondida, o header `Idempotency-Key` ausente ou inválido e, para cada regra, o status, o title e o detail do erro |
 
 O CI roda o mesmo `mvnw verify` a cada push na `main` e a cada pull request.
 
@@ -154,6 +159,7 @@ O saldo não é uma coluna: é calculado como a soma dos créditos menos a soma 
 ```http
 POST /transfers
 Content-Type: application/json
+Idempotency-Key: 3f2b8c1e-7a4d-4e5f-9b6a-1c2d3e4f5a6b
 
 {
   "fromAccountId": 1,
@@ -176,6 +182,21 @@ Resposta `201 Created`, com o header `Location: http://localhost:8081/transfers/
 ```
 
 A transferência só é aceita se as duas contas existirem e estiverem ativas, forem diferentes e a origem tiver saldo suficiente. Ela grava, na mesma transação, o registro da transferência, um débito na origem e um crédito no destino. As duas contas ficam trancadas até o fim da transação, então transferências simultâneas da mesma conta passam uma de cada vez. Se uma conta continuar ocupada por mais de 5 segundos, a resposta é `409 Account temporarily unavailable`, e a requisição pode ser repetida.
+
+#### Idempotência
+
+O header `Idempotency-Key` é obrigatório: um UUID gerado pelo cliente, um por transferência. Se a resposta se perder (a conexão cai, o tempo estoura), o cliente repete a requisição com a mesma chave, sem risco de transferir duas vezes:
+
+| Situação | Resposta |
+| --- | --- |
+| Chave nova | A transferência é criada: `201 Created` |
+| Mesma chave e mesmo corpo | Nenhuma transferência nova: `201 Created` com a transferência original (mesmo id e mesmo `Location`) |
+| Mesma chave e corpo diferente | `422 Idempotency-Key reused` |
+| Mesma chave em requisições simultâneas | Só uma transferência é criada; todas recebem a mesma |
+| Header ausente | `400 Missing required header` |
+| Header que não é UUID | `400 Invalid Idempotency-Key` |
+
+"Mesmo corpo" quer dizer o mesmo pedido, não o mesmo texto: `50` e `50.00`, ou os campos em outra ordem, contam como iguais. A chave fica registrada para sempre no banco, então a garantia não expira; o Redis guarda um atalho por 24 horas. Só transferências concluídas registram a chave: uma transferência recusada (por exemplo, por saldo insuficiente) pode ser repetida com a mesma chave e é avaliada de novo.
 
 ### Consultar transferência
 
@@ -226,6 +247,9 @@ Todos os erros seguem o padrão **ProblemDetail** ([RFC 9457](https://www.rfc-ed
 | Saldo insuficiente na origem | 422 | Insufficient balance |
 | Conta de origem ou destino inativa ou bloqueada | 422 | Account not active |
 | Conta ocupada por outra operação por mais de 5 segundos (tempo máximo de espera pela trava) | 409 | Account temporarily unavailable |
+| Header `Idempotency-Key` ausente na transferência | 400 | Missing required header |
+| Header `Idempotency-Key` que não é UUID | 400 | Invalid Idempotency-Key |
+| `Idempotency-Key` já usada com outro corpo | 422 | Idempotency-Key reused |
 | Erro inesperado, incluindo a conta caixa ausente no banco | 500 | Internal server error |
 
 > `404` fica para o que não existe. Quando a conta existe mas a transferência viola uma regra de negócio (mesma conta, saldo insuficiente, conta inativa ou bloqueada), a resposta é `422`. Nos erros de conta, o `detail` diz qual das duas falhou (por exemplo, `Destination account not found.` ou `Source account is inactive or blocked.`). Conta inativa e conta bloqueada respondem igual, para não expor o motivo do bloqueio a quem tenta transferir.
@@ -245,12 +269,16 @@ Todos os erros seguem o padrão **ProblemDetail** ([RFC 9457](https://www.rfc-ed
 - **Depósito pela conta caixa.** O dinheiro que entra de fora (um PIX recebido, um boleto pago) passa por uma conta interna, a conta caixa, que representa o mundo externo. Um depósito é uma transferência da conta caixa para a conta do cliente, com um débito na caixa e um crédito no cliente. A alternativa, um endpoint que só grava um crédito, foi descartada: o dinheiro surgiria sem contrapartida, quebrando a partida dobrada, e todo lançamento do ledger já pertence a uma transferência. Com a conta caixa, toda movimentação continua gerando um par de lançamentos que soma zero, e o saldo negativo da caixa mostra quanto dinheiro entrou no sistema. Em troca, a conta caixa é a única que pode ficar negativa, e clientes não podem transferir para ela nem a partir dela. A caixa é identificada pela coluna `account_type` (`CUSTOMER` ou `CASH`), existe uma só, criada por migration, e é a única conta sem CPF; o banco garante por `CHECK` que toda conta de cliente tem CPF. O tipo nunca vem da requisição: toda conta criada pela API é de cliente.
 - **Conta caixa invisível pela API.** Para quem usa a API, a conta caixa não existe: ela não aparece na listagem, e qualquer endpoint que receba o id dela (consulta, saldo, depósito e transferência, como origem ou destino) responde `404 Account not found`, exatamente como para um id inexistente. Toda checagem de existência feita a pedido de um cliente pergunta "a conta existe e é de cliente?", então não há caminho esquecido por onde a caixa escape, e a API não confirma que aquele id é especial.
 - **Regras do depósito.** O valor segue as regras da transferência e a conta de destino precisa existir (`404`) e estar ativa (`422 Account not active`). O depósito não verifica saldo, porque a origem é sempre a conta caixa, a única que pode ficar negativa. Se a conta caixa não existir no banco, é erro de configuração do sistema, não do cliente: a resposta é `500` com mensagem genérica, e o detalhe fica só no log. O depósito roda na mesma transação que grava a transferência e os dois lançamentos, como a transferência comum.
+- **Idempotência: como reconhecer o mesmo corpo.** Quando uma chave `Idempotency-Key` se repete, a API precisa saber se é uma nova tentativa da mesma transferência ou outra operação com a chave reaproveitada (`422`). O corpo não é comparado como texto, porque o mesmo pedido pode chegar com espaços, ordem de campos ou valor escrito diferente (`50` ou `50.00`), e uma nova tentativa legítima seria recusada. Em vez disso, o corpo já validado vira uma forma canônica, com o tipo da operação, os ids e o valor sempre com 2 casas (por exemplo, `TRANSFER|1|2|50.00`), e o que se guarda é o hash SHA-256 dela. O hash tem tamanho fixo, não guarda os dados da transferência junto com a chave e é comparado com uma igualdade simples. O tipo da operação entra para que, se outro endpoint passar a aceitar a chave, uma chave de depósito nunca seja confundida com uma de transferência.
+- **Idempotência: onde a chave fica guardada.** Na própria tabela `transfers`, na coluna `idempotency_key`, que já tem `UNIQUE`, ao lado de uma coluna com o hash do corpo. A chave é gravada na mesma transação da transferência, e a resposta de uma repetição é a própria transferência, buscada pela chave. Quando duas requisições com a mesma chave chegam juntas, o `UNIQUE` deixa só uma gravar. Uma tabela própria de chaves seria mais genérica, guardando qualquer resposta, inclusive erros, mas exigiria mais uma tabela gravada em sincronia com a transferência; como o depósito também gera uma transferência, a coluna poderá servir aos dois (por enquanto, só a transferência exige a chave; o depósito grava a coluna vazia, e o banco garante por `CHECK` que chave e hash estão sempre juntos ou ambos vazios). O limite aceito: só transferências concluídas ficam registradas. Uma transferência recusada por regra de negócio (saldo insuficiente, conta inativa) não é gravada, então uma repetição dela é avaliada de novo e pode passar se a situação mudou. A garantia que importa continua valendo: uma transferência concluída nunca se repete. Quando duas requisições com a mesma chave chegam juntas, as duas passam pela consulta sem achar nada e tentam gravar; o `UNIQUE` recusa a segunda, que então busca a transferência gravada pela primeira e a devolve.
+- **Idempotência com o Redis fora do ar.** O Redis é só um atalho para responder repetições sem ir ao banco; a garantia é o `UNIQUE` do banco. Por isso, se o Redis não responder, a API registra um aviso no log e segue pelo banco, um pouco mais lenta, mas correta. A alternativa, recusar transferências com `503` enquanto o Redis estiver fora, derrubaria a função principal por causa de um componente opcional. Para isso funcionar: o tempo de espera do Redis é curto (500 ms, contra 60 s do padrão), já que ele responde em menos de 1 ms quando está no ar; e o Redis não entra no status geral do `/actuator/health` (`management.health.redis.enabled=false`), para um orquestrador não tirar a aplicação do ar por causa dele.
+- **Idempotência: ordem das consultas.** A orquestração fica num service próprio, `IdempotencyService`, fora da transação da transferência: primeiro o Redis (o valor guardado é `hash|id`), depois o banco pela chave, e só então a transferência é criada. A gravação no Redis acontece depois que a transação termina, para o atalho nunca apontar para uma transferência que sofreu rollback. Numa repetição, a resposta é montada a partir da transferência gravada, buscada pelo id.
 - **Exceções de domínio separadas da infraestrutura.** Cada domínio tem suas exceções (`model/account/exception`, `model/transfer/exception`), e só o tratador global, em `infra`, sabe traduzi-las para status HTTP.
 - **Schema controlado só pelo Flyway.** O Hibernate roda com `ddl-auto=validate`: ele confere se as entidades batem com as tabelas, mas nunca altera o banco.
 - **Id numérico sequencial.** O id da conta é `BIGINT AUTO_INCREMENT`, mais simples e eficiente como chave primária no InnoDB.
 - **Segredos fora do código.** Credenciais vêm de variáveis de ambiente; o `.env` está no `.gitignore`.
 - **Dinheiro como `BigDecimal` com 2 casas** (`DECIMAL(19,2)` no MySQL). `double` e `float` estão fora, porque não representam centavos com exatidão (`0.1 + 0.2` dá `0.30000000000000004`). Entre `BigDecimal` e centavos em `long`, a escolha foi `BigDecimal`: é o padrão em Java para valores monetários, o valor é lido como dinheiro em toda a pilha (JSON, código e banco) e não exige conversão na entrada e na saída da API. O custo é ter que comparar valores com `compareTo`, e não com `equals`, e controlar a escala.
-- **Dois estados de transferência: `COMPLETED` e `REJECTED`.** A transferência roda numa única transação, então nunca existe uma transferência visível "em processamento": ela é gravada concluída ou não é gravada. `COMPLETED` significa que o débito e o crédito foram lançados no ledger. `REJECTED` registra uma transferência recusada por regra de negócio (como saldo insuficiente ou conta bloqueada), sem lançamentos, para auditoria, métricas e para a idempotência devolver a mesma resposta numa nova tentativa. Erros de entrada (valor inválido, campo faltando) devolvem 400 e não são gravados como transferência. Hoje as recusas por regra de negócio ainda não são gravadas como `REJECTED`; isso entra junto com a idempotência.
+- **Dois estados de transferência: `COMPLETED` e `REJECTED`.** A transferência roda numa única transação, então nunca existe uma transferência visível "em processamento": ela é gravada concluída ou não é gravada. `COMPLETED` significa que o débito e o crédito foram lançados no ledger. `REJECTED` registra uma transferência recusada por regra de negócio (como saldo insuficiente ou conta bloqueada), sem lançamentos, para auditoria, métricas e para a idempotência devolver a mesma resposta numa nova tentativa. Erros de entrada (valor inválido, campo faltando) devolvem 400 e não são gravados como transferência. Hoje as recusas por regra de negócio ainda não são gravadas como `REJECTED`; isso fica para depois da idempotência, que no primeiro momento registra só as transferências concluídas.
 
 ## Roadmap
 
@@ -260,7 +288,7 @@ Todos os erros seguem o padrão **ProblemDetail** ([RFC 9457](https://www.rfc-ed
 - [x] Regras de transferência: valor inválido, mesma conta, conta inexistente, conta inativa ou bloqueada e saldo insuficiente
 - [x] Depósito pela conta caixa, invisível pela API
 - [x] Concorrência: lock pessimista das contas em ordem de id
-- [ ] Idempotência com o header `Idempotency-Key` (Redis e banco)
+- [x] Idempotência com o header `Idempotency-Key` (Redis e banco)
 - [ ] Autenticação com JWT
 - [ ] Documentação OpenAPI
 - [ ] Outbox e Kafka, com um `statement-service` de extrato
