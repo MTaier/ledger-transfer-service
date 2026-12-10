@@ -8,12 +8,13 @@ import com.springboot.accounts_service.model.transfer.dto.TransferExit;
 import com.springboot.accounts_service.service.AccountService;
 import com.springboot.accounts_service.service.TransferService;
 import jakarta.validation.Valid;
-import org.springframework.data.domain.Pageable;
-import org.springframework.data.web.PageableDefault;
-import org.springframework.data.web.PagedModel;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.util.UriComponentsBuilder;
+
+import java.util.Objects;
 
 @RestController
 @RequestMapping("/accounts")
@@ -28,9 +29,11 @@ public class AccountController {
     }
 
     @PostMapping
-    public ResponseEntity<DataAccountDetails> postAccount(@RequestBody @Valid DataAccountCreation data, UriComponentsBuilder uriBuilder) {
+    public ResponseEntity<DataAccountDetails> postAccount(@AuthenticationPrincipal Jwt jwt, @RequestBody @Valid DataAccountCreation data, UriComponentsBuilder uriBuilder) {
 
-        var account = accountService.createAccount(data);
+        var userId = Long.parseLong(Objects.requireNonNull(jwt.getSubject()));
+
+        var account = accountService.createAccount(userId, data);
 
         var uri = uriBuilder
                 .path("/accounts/{id}")
@@ -42,40 +45,45 @@ public class AccountController {
 
     }
 
-    @GetMapping
-    public ResponseEntity<PagedModel<DataAccountDetails>> getAllAccounts(
-            @PageableDefault(size = 10) Pageable pageable) {
+    @GetMapping("/me")
+    public ResponseEntity<DataAccountDetails> getMyAccount(@AuthenticationPrincipal Jwt jwt) {
 
-        var accounts = accountService.listAllAccounts(pageable);
+        var userId = Long.parseLong(Objects.requireNonNull(jwt.getSubject()));
 
-        var response = accounts.map(DataAccountDetails::new);
+        var account = accountService.fetchMyAccount(userId);
 
-        return ResponseEntity.ok(new PagedModel<>(response));
+        return ResponseEntity.ok(new DataAccountDetails(account));
 
     }
 
     @GetMapping("/{id}")
-    public ResponseEntity<DataAccountDetails> getAccount(@PathVariable Long id) {
+    public ResponseEntity<DataAccountDetails> getAccount(@AuthenticationPrincipal Jwt jwt, @PathVariable Long id) {
 
-        var account = accountService.fetchAccount(id);
+        var userId = Long.parseLong(Objects.requireNonNull(jwt.getSubject()));
+
+        var account = accountService.fetchAccount(userId, id);
 
         return ResponseEntity.ok(new DataAccountDetails(account));
 
     }
 
     @GetMapping("/{id}/balance")
-    public ResponseEntity<DataAccountBalance> getAccountBalance(@PathVariable Long id) {
+    public ResponseEntity<DataAccountBalance> getAccountBalance(@AuthenticationPrincipal Jwt jwt, @PathVariable Long id) {
 
-        var balance = accountService.getBalance(id);
+        var userId = Long.parseLong(Objects.requireNonNull(jwt.getSubject()));
+
+        var balance = accountService.getBalance(userId, id);
 
         return ResponseEntity.ok(new DataAccountBalance(id, balance));
 
     }
 
     @PostMapping("/{id}/deposits")
-    public ResponseEntity<TransferExit> postDeposit(@PathVariable Long id, @RequestBody @Valid DepositEntry depositData, UriComponentsBuilder uriBuilder) {
+    public ResponseEntity<TransferExit> postDeposit(@AuthenticationPrincipal Jwt jwt, @PathVariable Long id, @RequestBody @Valid DepositEntry depositData, UriComponentsBuilder uriBuilder) {
 
-        var deposit = transferService.createDeposit(id, depositData);
+        var userId = Long.parseLong(Objects.requireNonNull(jwt.getSubject()));
+
+        var deposit = transferService.createDeposit(userId, id, depositData);
 
         var uri = uriBuilder
                 .path("/transfers/{id}")

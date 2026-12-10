@@ -9,4 +9,5 @@ import java.util.UUID;
 public interface TransferRepository extends JpaRepository<Transfer, Long> {
 
     Optional<Transfer> findByIdempotencyKey(UUID idempotencyKey);
+
 }

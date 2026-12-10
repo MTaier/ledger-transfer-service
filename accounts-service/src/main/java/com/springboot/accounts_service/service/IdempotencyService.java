@@ -36,15 +36,15 @@ public class IdempotencyService {
         this.transferRepository = transferRepository;
     }
 
-    public Transfer createTransfer(UUID idempotencyKey, TransferEntry data) {
+    public Transfer createTransfer(Long userId, UUID idempotencyKey, TransferEntry data) {
 
         var redisKey = REDIS_KEY_PREFIX + idempotencyKey;
-        var requestHash = calculateHash(data);
+        var requestHash = calculateHash(userId, data);
 
         var cached = readFromRedis(redisKey);
         if (cached.isPresent()) {
             ensureSameRequest(cached.get().requestHash(), requestHash);
-            return transferService.fetchTransfer(cached.get().transferId());
+            return transferService.fetchTransfer(userId, cached.get().transferId());
         }
 
         var existingTransfer = transferRepository.findByIdempotencyKey(idempotencyKey);
@@ -57,7 +57,7 @@ public class IdempotencyService {
 
         Transfer transfer;
         try {
-            transfer = transferService.createTransfer(idempotencyKey, data, requestHash);
+            transfer = transferService.createTransfer(userId, idempotencyKey, data, requestHash);
         } catch (DataIntegrityViolationException ex) {
             var winner = transferRepository.findByIdempotencyKey(idempotencyKey)
                     .orElseThrow(() -> ex);
@@ -101,8 +101,9 @@ public class IdempotencyService {
 
     private record CachedTransfer(String requestHash, Long transferId) {}
 
-    private String calculateHash(TransferEntry data) {
-        var canonical = "TRANSFER|%d|%d|%s".formatted(
+    private String calculateHash(Long userId, TransferEntry data) {
+        var canonical = "TRANSFER|%d|%d|%d|%s".formatted(
+                userId,
                 data.fromAccountId(),
                 data.toAccountId(),
                 data.amount().setScale(2).toPlainString()

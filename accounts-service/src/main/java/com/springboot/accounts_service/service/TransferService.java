@@ -30,15 +30,17 @@ public class TransferService {
     private final TransferRepository transferRepository;
     private final LedgerEntryRepository ledgerEntryRepository;
     private final AccountRepository accountRepository;
+    private final AccountService accountService;
 
-    public TransferService(TransferRepository transferRepository, LedgerEntryRepository ledgerEntryRepository, AccountRepository accountRepository) {
+    public TransferService(TransferRepository transferRepository, LedgerEntryRepository ledgerEntryRepository, AccountRepository accountRepository, AccountService accountService) {
         this.transferRepository = transferRepository;
         this.ledgerEntryRepository = ledgerEntryRepository;
         this.accountRepository = accountRepository;
+        this.accountService = accountService;
     }
 
     @Transactional
-    public Transfer createTransfer(UUID idempotencyKey, TransferEntry data, String requestHash) {
+    public Transfer createTransfer(Long userId, UUID idempotencyKey, TransferEntry data, String requestHash) {
 
         if (data.toAccountId().equals(data.fromAccountId())) {
             throw new SameAccountTransferException();
@@ -58,6 +60,10 @@ public class TransferService {
         var source = sourceAccount.orElseThrow(
                 () -> new AccountNotFoundException("Source account not found.")
         );
+
+        if (!source.getUserId().equals(userId)) {
+            throw new AccountNotFoundException("Source account not found.");
+        }
 
         var destination = destinationAccount.orElseThrow(
                 () -> new AccountNotFoundException("Destination account not found.")
@@ -83,23 +89,26 @@ public class TransferService {
         return transfer;
     }
 
-    public Transfer fetchTransfer(Long id) {
-        return transferRepository.findById(id)
+    public Transfer fetchTransfer(Long userId, Long id) {
+
+        var transfer = transferRepository.findById(id)
                 .orElseThrow(TransferNotFoundException::new);
+
+        var isOwner = accountRepository.existsByIdAndUserId(transfer.getFromAccountId(), userId) || accountRepository.existsByIdAndUserId(transfer.getToAccountId(), userId);
+
+        if (!isOwner) {
+            throw new TransferNotFoundException();
+        }
+
+        return transfer;
     }
 
     @Transactional
-    public Transfer createDeposit(Long id, DepositEntry depositData) {
+    public Transfer createDeposit(Long userId, Long id, DepositEntry depositData) {
 
-        if (!accountRepository.existsById(id)) {
-            throw new AccountNotFoundException();
-        }
+        var account = accountService.fetchAccount(userId, id);
 
-        if (!accountRepository.existsByIdAndAccountType(id, AccountType.CUSTOMER)) {
-            throw new AccountNotFoundException();
-        }
-
-        if (!accountRepository.existsByIdAndStatus(id, AccountStatus.ACTIVE)) {
+        if (account.getStatus() != AccountStatus.ACTIVE) {
             throw new InactiveAccountException();
         }
 

@@ -1,15 +1,17 @@
 package com.springboot.accounts_service.controller;
 
-import com.springboot.accounts_service.model.account.dto.DataAccountDetails;
 import com.springboot.accounts_service.model.transfer.dto.TransferEntry;
 import com.springboot.accounts_service.model.transfer.dto.TransferExit;
 import com.springboot.accounts_service.service.IdempotencyService;
 import com.springboot.accounts_service.service.TransferService;
 import jakarta.validation.Valid;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.util.UriComponentsBuilder;
 
+import java.util.Objects;
 import java.util.UUID;
 
 @RestController
@@ -25,9 +27,11 @@ public class TransferController {
     }
 
     @PostMapping
-    public ResponseEntity<TransferExit> postTransfer(@RequestHeader("Idempotency-Key") UUID idempotencyKey, @RequestBody @Valid TransferEntry data, UriComponentsBuilder uriBuilder) {
+    public ResponseEntity<TransferExit> postTransfer(@AuthenticationPrincipal Jwt jwt, @RequestHeader("Idempotency-Key") UUID idempotencyKey, @RequestBody @Valid TransferEntry data, UriComponentsBuilder uriBuilder) {
 
-        var transfer = idempotencyService.createTransfer(idempotencyKey, data);
+        var userId = Long.parseLong(Objects.requireNonNull(jwt.getSubject()));
+
+        var transfer = idempotencyService.createTransfer(userId, idempotencyKey, data);
 
         var uri = uriBuilder
                 .path("/transfers/{id}")
@@ -39,9 +43,11 @@ public class TransferController {
     }
 
     @GetMapping("/{id}")
-    public ResponseEntity<TransferExit> getTransfer(@PathVariable Long id) {
+    public ResponseEntity<TransferExit> getTransfer(@AuthenticationPrincipal Jwt jwt, @PathVariable Long id) {
 
-        var transfer = transferService.fetchTransfer(id);
+        var userId = Long.parseLong(Objects.requireNonNull(jwt.getSubject()));
+
+        var transfer = transferService.fetchTransfer(userId, id);
 
         return ResponseEntity.ok(new TransferExit(transfer));
 

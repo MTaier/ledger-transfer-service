@@ -26,7 +26,7 @@ public interface AccountRepository extends JpaRepository<Account, Long> {
     @Transactional
     void deleteByAccountType(AccountType accountType);
 
-    Page<Account> findAllByAccountType(AccountType accountType, Pageable pageable);
+    Optional<Account> findByUserId(Long userId);
 
     Optional<Account> findByIdAndAccountType(Long id, AccountType accountType);
 
@@ -38,4 +38,10 @@ public interface AccountRepository extends JpaRepository<Account, Long> {
             AND a.accountType = com.springboot.accounts_service.model.account.AccountType.CUSTOMER
     """)
     Optional<Account> findCustomerByIdForUpdate(Long id);
+
+    Optional<Account> findByIdAndUserId(Long id, Long userId);
+
+    boolean existsByUserId(Long userId);
+
+    boolean existsByIdAndUserId(Long id, Long userId);
 }

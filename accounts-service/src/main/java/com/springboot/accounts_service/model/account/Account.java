@@ -15,6 +15,9 @@ public class Account {
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
+    @Column(name = "user_id")
+    private Long userId;
+
     @NotBlank
     private String ownerName;
 
@@ -36,7 +39,8 @@ public class Account {
     protected Account() {
     }
 
-    public Account(String ownerName, String document) {
+    public Account(Long userId, String ownerName, String document) {
+        this.userId = userId;
         this.ownerName = ownerName;
         this.document = document;
         this.status = AccountStatus.ACTIVE;
@@ -46,6 +50,10 @@ public class Account {
 
     public Long getId() {
         return id;
+    }
+
+    public Long getUserId() {
+        return userId;
     }
 
     public String getOwnerName() {

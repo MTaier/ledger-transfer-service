@@ -3,6 +3,7 @@ package com.springboot.accounts_service.service;
 import com.springboot.accounts_service.model.account.Account;
 import com.springboot.accounts_service.model.account.AccountType;
 import com.springboot.accounts_service.model.account.dto.DataAccountCreation;
+import com.springboot.accounts_service.model.account.exception.AccountAlreadyExistsException;
 import com.springboot.accounts_service.model.account.exception.AccountNotFoundException;
 import com.springboot.accounts_service.model.account.exception.DocumentAlreadyRegisteredException;
 import com.springboot.accounts_service.model.account.exception.InvalidDocumentException;
@@ -11,8 +12,6 @@ import com.springboot.accounts_service.repository.AccountRepository;
 import com.springboot.accounts_service.repository.LedgerEntryRepository;
 import org.hibernate.exception.ConstraintViolationException;
 import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.data.domain.Page;
-import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -30,7 +29,11 @@ public class AccountService {
     }
 
     @Transactional
-    public Account createAccount(DataAccountCreation data) {
+    public Account createAccount(Long userId, DataAccountCreation data) {
+
+        if (accountRepository.existsByUserId(userId)) {
+            throw new AccountAlreadyExistsException();
+        }
 
         var document = CpfUtils.normalizeDocument(data.document());
 
@@ -42,7 +45,7 @@ public class AccountService {
             throw new DocumentAlreadyRegisteredException();
         }
 
-        var account = new Account(data.ownerName(), document);
+        var account = new Account(userId, data.ownerName(), document);
 
         try {
             return accountRepository.saveAndFlush(account);
@@ -50,31 +53,35 @@ public class AccountService {
             if (isDocumentUniqueViolation(e)) {
                 throw new DocumentAlreadyRegisteredException();
             }
+
+            if (isUserUniqueViolation(e)) {
+                throw new AccountAlreadyExistsException();
+            }
+
             throw e;
         }
     }
 
-    public Page<Account> listAllAccounts(Pageable pageable) {
-        return accountRepository.findAllByAccountType(AccountType.CUSTOMER, pageable);
+    public Account fetchMyAccount(Long userId) {
+        return accountRepository.findByUserId(userId).orElseThrow(AccountNotFoundException::new);
     }
 
-    public Account fetchAccount(Long id) {
-        return accountRepository.findByIdAndAccountType(id, AccountType.CUSTOMER)
-                .orElseThrow(AccountNotFoundException::new);
-    }
-
-    @Transactional(readOnly = true)
-    public BigDecimal getBalance(Long id) {
-
-        var account = accountRepository.findById(id)
+    public Account fetchAccount(Long userId, Long id) {
+        var account =  accountRepository.findByIdAndUserId(id, userId)
                 .orElseThrow(AccountNotFoundException::new);
 
         if (account.getAccountType() != AccountType.CUSTOMER) {
             throw new AccountNotFoundException();
         }
 
-        return ledgerEntryRepository.calculateBalanceByAccountId(id);
+        return account;
+    }
 
+    @Transactional(readOnly = true)
+    public BigDecimal getBalance(Long userId, Long id) {
+        fetchAccount(userId, id);
+
+        return ledgerEntryRepository.calculateBalanceByAccountId(id);
     }
 
 
@@ -86,6 +93,12 @@ public class AccountService {
         return e.getCause() instanceof ConstraintViolationException cve
                 && cve.getConstraintName() != null
                 && cve.getConstraintName().contains("uk_document");
+    }
+
+    private boolean isUserUniqueViolation(DataIntegrityViolationException e) {
+        return e.getCause() instanceof ConstraintViolationException cve
+                && cve.getConstraintName() != null
+                && cve.getConstraintName().contains("uk_accounts_user");
     }
 
 
