@@ -1,6 +1,7 @@
 package com.springboot.accounts_service.service;
 
 import com.springboot.accounts_service.TestcontainersConfiguration;
+import com.springboot.accounts_service.support.TestDataFactory;
 import com.springboot.accounts_service.model.account.Account;
 import com.springboot.accounts_service.model.account.AccountType;
 import com.springboot.accounts_service.model.ledger.LedgerEntry;
@@ -28,7 +29,7 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.doThrow;
 
 @SpringBootTest
-@Import(TestcontainersConfiguration.class)
+@Import({TestcontainersConfiguration.class, TestDataFactory.class})
 public class TransferServiceAtomicityTest {
 
     @Autowired
@@ -36,6 +37,9 @@ public class TransferServiceAtomicityTest {
 
     @Autowired
     private AccountRepository accountRepository;
+
+    @Autowired
+    private TestDataFactory testData;
 
     @Autowired
     private TransferRepository transferRepository;
@@ -47,14 +51,14 @@ public class TransferServiceAtomicityTest {
     void cleanUp() {
         ledgerEntryRepository.deleteAll();
         transferRepository.deleteAll();
-        accountRepository.deleteByAccountType(AccountType.CUSTOMER);
+        testData.deleteCustomerAccountsAndUsers();
     }
 
     @Test
     @DisplayName("Rolls back the transfer and the debit when saving the credit fails")
     void shouldRollbackEverythingWhenCreditEntryFails() {
-        var payer = accountRepository.save(new Account("John Doe", "88461276094"));
-        var receiver = accountRepository.save(new Account("Jane Doe", "12345678909"));
+        var payer = testData.createAccount("John Doe", "88461276094");
+        var receiver = testData.createAccount("Jane Doe", "12345678909");
 
         var funding = transferRepository.save(
                 new Transfer(receiver.getId(), payer.getId(), new BigDecimal("500.00"), TransferStatus.COMPLETED));
@@ -67,7 +71,7 @@ public class TransferServiceAtomicityTest {
 
         var request = new TransferEntry(payer.getId(), receiver.getId(), new BigDecimal("100.00"));
 
-        assertThatThrownBy(() -> transferService.createTransfer(UUID.randomUUID(), request, "a".repeat(64)))
+        assertThatThrownBy(() -> transferService.createTransfer(payer.getUserId(), UUID.randomUUID(), request, "a".repeat(64)))
                 .hasMessage("Simulated failure");
 
         assertThat(transferRepository.count()).isEqualTo(1);

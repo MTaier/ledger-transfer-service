@@ -1,8 +1,8 @@
 package com.springboot.accounts_service.service;
 
 import com.springboot.accounts_service.model.account.Account;
-import com.springboot.accounts_service.model.account.AccountType;
 import com.springboot.accounts_service.model.account.dto.DataAccountCreation;
+import com.springboot.accounts_service.model.account.exception.AccountAlreadyExistsException;
 import com.springboot.accounts_service.model.account.exception.AccountNotFoundException;
 import com.springboot.accounts_service.model.account.exception.DocumentAlreadyRegisteredException;
 import com.springboot.accounts_service.model.account.exception.InvalidDocumentException;
@@ -29,6 +29,8 @@ import static org.mockito.Mockito.*;
 @ExtendWith(MockitoExtension.class)
 public class AccountServiceTest {
 
+    private static final Long USER_ID = 10L;
+
     @Mock
     private AccountRepository accountRepository;
 
@@ -39,7 +41,7 @@ public class AccountServiceTest {
     private AccountService accountService;
 
     @Test
-    @DisplayName("Creates an account with normalized CPF")
+    @DisplayName("Creates an account with normalized CPF, owned by the user")
     void shouldCreateAccountSuccessfully() {
         var data = new DataAccountCreation(
                 "John Doe",
@@ -52,14 +54,48 @@ public class AccountServiceTest {
         when(accountRepository.saveAndFlush(any(Account.class)))
                 .thenAnswer(invocation -> invocation.getArgument(0));
 
-        var result = accountService.createAccount(data);
+        var result = accountService.createAccount(USER_ID, data);
 
         assertThat(result).isNotNull();
+        assertThat(result.getUserId()).isEqualTo(USER_ID);
         assertThat(result.getOwnerName()).isEqualTo("John Doe");
         assertThat(result.getDocument()).isEqualTo("88461276094");
 
         verify(accountRepository).existsByDocument("88461276094");
         verify(accountRepository).saveAndFlush(any(Account.class));
+    }
+
+    @Test
+    @DisplayName("Throws AccountAlreadyExistsException and saves nothing when the user already has an account")
+    void shouldRejectSecondAccountForSameUser() {
+        var data = new DataAccountCreation("John Doe", "884.612.760-94");
+
+        when(accountRepository.existsByUserId(USER_ID)).thenReturn(true);
+
+        assertThatThrownBy(() -> accountService.createAccount(USER_ID, data))
+                .isInstanceOf(AccountAlreadyExistsException.class);
+
+        verify(accountRepository, never()).saveAndFlush(any(Account.class));
+    }
+
+    @Test
+    @DisplayName("Maps a concurrent unique-user violation to AccountAlreadyExistsException")
+    void shouldRejectSecondAccountOnConcurrentInsert() {
+        var data = new DataAccountCreation("John Doe", "884.612.760-94");
+
+        when(accountRepository.existsByDocument("88461276094")).thenReturn(false);
+
+        var constraintViolation = new ConstraintViolationException(
+                "Duplicate user",
+                new SQLException(),
+                "uk_accounts_user"
+        );
+
+        when(accountRepository.saveAndFlush(any(Account.class)))
+                .thenThrow(new DataIntegrityViolationException("Unique constraint violation", constraintViolation));
+
+        assertThatThrownBy(() -> accountService.createAccount(USER_ID, data))
+                .isInstanceOf(AccountAlreadyExistsException.class);
     }
 
     @Test
@@ -70,7 +106,7 @@ public class AccountServiceTest {
                 "884.612.760-95"
         );
 
-        assertThatThrownBy(() -> accountService.createAccount(data))
+        assertThatThrownBy(() -> accountService.createAccount(USER_ID, data))
                 .isInstanceOf(InvalidDocumentException.class);
 
         verify(accountRepository, never()).existsByDocument(anyString());
@@ -88,7 +124,7 @@ public class AccountServiceTest {
         when(accountRepository.existsByDocument("88461276094"))
                 .thenReturn(true);
 
-        assertThatThrownBy(() -> accountService.createAccount(data))
+        assertThatThrownBy(() -> accountService.createAccount(USER_ID, data))
                 .isInstanceOf(DocumentAlreadyRegisteredException.class);
 
         verify(accountRepository).existsByDocument("88461276094");
@@ -118,7 +154,7 @@ public class AccountServiceTest {
                         constraintViolation
                 ));
 
-        assertThatThrownBy(() -> accountService.createAccount(data))
+        assertThatThrownBy(() -> accountService.createAccount(USER_ID, data))
                 .isInstanceOf(DocumentAlreadyRegisteredException.class);
 
         verify(accountRepository).existsByDocument("88461276094");
@@ -126,21 +162,7 @@ public class AccountServiceTest {
     }
 
     @Test
-    @DisplayName("Throws AccountNotFoundException when fetching a missing account")
-    void shouldThrowWhenAccountDoesNotExist() {
-        Long accountId = 999L;
-
-        when(accountRepository.findByIdAndAccountType(accountId, AccountType.CUSTOMER))
-                .thenReturn(Optional.empty());
-
-        assertThatThrownBy(() -> accountService.fetchAccount(accountId))
-                .isInstanceOf(AccountNotFoundException.class);
-
-        verify(accountRepository).findByIdAndAccountType(accountId, AccountType.CUSTOMER);
-    }
-
-    @Test
-    @DisplayName("Rethrows integrity violations that are not about the CPF")
+    @DisplayName("Rethrows integrity violations that are not about the CPF or the owner")
     void shouldNotTreatOtherIntegrityViolationAsDuplicateDocument() {
         var data = new DataAccountCreation(
                 "John Doe",
@@ -164,7 +186,7 @@ public class AccountServiceTest {
         when(accountRepository.saveAndFlush(any(Account.class)))
                 .thenThrow(integrityViolation);
 
-        assertThatThrownBy(() -> accountService.createAccount(data))
+        assertThatThrownBy(() -> accountService.createAccount(USER_ID, data))
                 .isSameAs(integrityViolation);
 
         verify(accountRepository).existsByDocument("88461276094");
@@ -172,31 +194,63 @@ public class AccountServiceTest {
     }
 
     @Test
-    @DisplayName("Returns the ledger balance of an existing account")
+    @DisplayName("Throws AccountNotFoundException when the account does not exist or belongs to another user")
+    void shouldThrowWhenAccountIsNotFoundForUser() {
+        Long accountId = 999L;
+
+        when(accountRepository.findByIdAndUserId(accountId, USER_ID))
+                .thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> accountService.fetchAccount(USER_ID, accountId))
+                .isInstanceOf(AccountNotFoundException.class);
+
+        verify(accountRepository).findByIdAndUserId(accountId, USER_ID);
+    }
+
+    @Test
+    @DisplayName("Returns the account of the user")
+    void shouldFetchMyAccount() {
+        var account = new Account(USER_ID, "John Doe", "88461276094");
+
+        when(accountRepository.findByUserId(USER_ID)).thenReturn(Optional.of(account));
+
+        assertThat(accountService.fetchMyAccount(USER_ID)).isSameAs(account);
+    }
+
+    @Test
+    @DisplayName("Throws AccountNotFoundException when the user has no account yet")
+    void shouldThrowWhenUserHasNoAccount() {
+        when(accountRepository.findByUserId(USER_ID)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> accountService.fetchMyAccount(USER_ID))
+                .isInstanceOf(AccountNotFoundException.class);
+    }
+
+    @Test
+    @DisplayName("Returns the ledger balance of an account owned by the user")
     void shouldReturnBalanceWhenAccountExists() {
         Long accountId = 1L;
 
-        when(accountRepository.findById(accountId)).thenReturn(Optional.of(new Account("John Doe", "88461276094")));
+        when(accountRepository.findByIdAndUserId(accountId, USER_ID))
+                .thenReturn(Optional.of(new Account(USER_ID, "John Doe", "88461276094")));
         when(ledgerEntryRepository.calculateBalanceByAccountId(accountId)).thenReturn(new BigDecimal("500.00"));
 
-        var result = accountService.getBalance(accountId);
+        var result = accountService.getBalance(USER_ID, accountId);
 
         assertThat(result).isEqualByComparingTo(new BigDecimal("500.00"));
     }
 
     @Test
-    @DisplayName("Throws AccountNotFoundException and skips the balance query for a missing account")
+    @DisplayName("Throws AccountNotFoundException and skips the balance query when the account is not the user's")
     void shouldThrowWhenAccountDoesNotExistOnBalance() {
         Long accountId = 999L;
 
-        when(accountRepository.findById(accountId))
+        when(accountRepository.findByIdAndUserId(accountId, USER_ID))
                 .thenReturn(Optional.empty());
 
-        assertThatThrownBy(() -> accountService.getBalance(accountId))
+        assertThatThrownBy(() -> accountService.getBalance(USER_ID, accountId))
                 .isInstanceOf(AccountNotFoundException.class);
 
-        verify(accountRepository).findById(accountId);
         verify(ledgerEntryRepository, never()).calculateBalanceByAccountId(accountId);
     }
-
 }

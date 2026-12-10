@@ -1,6 +1,7 @@
 package com.springboot.accounts_service.repository;
 
 import com.springboot.accounts_service.TestcontainersConfiguration;
+import com.springboot.accounts_service.support.TestDataFactory;
 import com.springboot.accounts_service.model.account.Account;
 import com.springboot.accounts_service.model.ledger.LedgerEntry;
 import com.springboot.accounts_service.model.ledger.LedgerEntryDirection;
@@ -19,7 +20,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 @DataJpaTest
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
-@Import(TestcontainersConfiguration.class)
+@Import({TestcontainersConfiguration.class, TestDataFactory.class})
 public class LedgerEntryRepositoryTest {
 
     private static final String VALID_DOCUMENT_1 = "12345678909";
@@ -27,6 +28,9 @@ public class LedgerEntryRepositoryTest {
 
     @Autowired
     private AccountRepository accountRepository;
+
+    @Autowired
+    private TestDataFactory testData;
 
     @Autowired
     private TransferRepository transferRepository;
@@ -37,7 +41,7 @@ public class LedgerEntryRepositoryTest {
     @Test
     @DisplayName("Balance is zero for an account without ledger entries")
     void shouldReturnZeroWhenAccountHasNoEntries() {
-        var account = accountRepository.save(new Account("John Doe", VALID_DOCUMENT_1));
+        var account = testData.createAccount("John Doe", VALID_DOCUMENT_1);
 
         var balance = ledgerEntryRepository.calculateBalanceByAccountId(account.getId());
 
@@ -47,8 +51,8 @@ public class LedgerEntryRepositoryTest {
     @Test
     @DisplayName("Balance is the sum of credits when there are no debits")
     void shouldSumCreditsWhenAccountHasOnlyCredits() {
-        var account = accountRepository.save(new Account("John Doe", VALID_DOCUMENT_1));
-        var source = accountRepository.save(new Account("Jane Doe", VALID_DOCUMENT_2));
+        var account = testData.createAccount("John Doe", VALID_DOCUMENT_1);
+        var source = testData.createAccount("Jane Doe", VALID_DOCUMENT_2);
 
         var firstTransfer = transferRepository.save(
                 new Transfer(source.getId(), account.getId(), new BigDecimal("100.00"), TransferStatus.COMPLETED));
@@ -66,8 +70,8 @@ public class LedgerEntryRepositoryTest {
     @Test
     @DisplayName("Balance is credits minus debits")
     void shouldSubtractDebitsFromCredits() {
-        var account = accountRepository.save(new Account("John Doe", VALID_DOCUMENT_1));
-        var source = accountRepository.save(new Account("Jane Doe", VALID_DOCUMENT_2));
+        var account = testData.createAccount("John Doe", VALID_DOCUMENT_1);
+        var source = testData.createAccount("Jane Doe", VALID_DOCUMENT_2);
 
         var firstTransfer = transferRepository.save(
                 new Transfer(source.getId(), account.getId(), new BigDecimal("100.00"), TransferStatus.COMPLETED));
@@ -85,9 +89,9 @@ public class LedgerEntryRepositoryTest {
     @Test
     @DisplayName("Balance ignores ledger entries of other accounts")
     void shouldIgnoreEntriesFromOtherAccounts() {
-        var account1 = accountRepository.save(new Account("John Doe", VALID_DOCUMENT_1));
-        var account2 = accountRepository.save(new Account("Jane Doe", VALID_DOCUMENT_2));
-        var source = accountRepository.save(new Account("Maria Silva", "27879719032"));
+        var account1 = testData.createAccount("John Doe", VALID_DOCUMENT_1);
+        var account2 = testData.createAccount("Jane Doe", VALID_DOCUMENT_2);
+        var source = testData.createAccount("Maria Silva", "27879719032");
 
         var firstTransfer = transferRepository.save(
                 new Transfer(source.getId(), account1.getId(), new BigDecimal("100.00"), TransferStatus.COMPLETED));

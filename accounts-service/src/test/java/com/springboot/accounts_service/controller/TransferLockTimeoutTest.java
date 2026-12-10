@@ -1,6 +1,7 @@
 package com.springboot.accounts_service.controller;
 
 import com.springboot.accounts_service.TestcontainersConfiguration;
+import com.springboot.accounts_service.support.TestDataFactory;
 import com.springboot.accounts_service.model.account.Account;
 import com.springboot.accounts_service.model.account.AccountType;
 import com.springboot.accounts_service.model.transfer.dto.DepositEntry;
@@ -25,6 +26,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.UUID;
 
+import static com.springboot.accounts_service.support.AuthTestSupport.asOwnerOf;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -37,7 +39,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  */
 @SpringBootTest(properties = "spring.datasource.hikari.connection-init-sql=SET SESSION innodb_lock_wait_timeout=1")
 @AutoConfigureMockMvc
-@Import(TestcontainersConfiguration.class)
+@Import({TestcontainersConfiguration.class, TestDataFactory.class})
 class TransferLockTimeoutTest {
 
     @Autowired
@@ -48,6 +50,9 @@ class TransferLockTimeoutTest {
 
     @Autowired
     private AccountRepository accountRepository;
+
+    @Autowired
+    private TestDataFactory testData;
 
     @Autowired
     private TransferRepository transferRepository;
@@ -62,15 +67,15 @@ class TransferLockTimeoutTest {
     void cleanUp() {
         ledgerEntryRepository.deleteAll();
         transferRepository.deleteAll();
-        accountRepository.deleteByAccountType(AccountType.CUSTOMER);
+        testData.deleteCustomerAccountsAndUsers();
     }
 
     @Test
     @DisplayName("POST /transfers returns 409 when the account stays locked longer than the lock wait timeout")
     void shouldReturnConflictWhenLockWaitTimesOut() throws Exception {
-        var source = accountRepository.save(new Account("John Doe", "88461276094"));
-        var destination = accountRepository.save(new Account("Jane Doe", "12345678909"));
-        transferService.createDeposit(source.getId(), new DepositEntry(new BigDecimal("100.00")));
+        var source = testData.createAccount("John Doe", "88461276094");
+        var destination = testData.createAccount("Jane Doe", "12345678909");
+        transferService.createDeposit(source.getUserId(), source.getId(), new DepositEntry(new BigDecimal("100.00")));
 
         // lockAcquired: avisa que a trava ja existe, para a requisicao nao chegar antes dela.
         // release: segura a transacao aberta ate a requisicao terminar.
@@ -92,6 +97,7 @@ class TransferLockTimeoutTest {
             assertThat(lockAcquired.await(10, TimeUnit.SECONDS)).as("lock acquired by the holder").isTrue();
 
             mockMvc.perform(post("/transfers")
+                            .with(asOwnerOf(source))
                         .header("Idempotency-Key", UUID.randomUUID().toString())
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("""

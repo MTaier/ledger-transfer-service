@@ -1,6 +1,7 @@
 package com.springboot.accounts_service.repository;
 
 import com.springboot.accounts_service.TestcontainersConfiguration;
+import com.springboot.accounts_service.support.TestDataFactory;
 import com.springboot.accounts_service.model.account.Account;
 import com.springboot.accounts_service.model.account.AccountType;
 import org.junit.jupiter.api.DisplayName;
@@ -23,7 +24,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
 // É este import que sobe o MySQL 8.4 no Docker e aponta o datasource para ele.
 // Faltava ele: sem o container, o Spring caía no application.properties (localhost + ${DB_USERNAME}).
-@Import(TestcontainersConfiguration.class)
+@Import({TestcontainersConfiguration.class, TestDataFactory.class})
 class AccountRepositoryTest {
 
     // CPF válido (dígitos verificadores corretos), já normalizado, como o service grava.
@@ -32,10 +33,13 @@ class AccountRepositoryTest {
     @Autowired
     private AccountRepository accountRepository;
 
+    @Autowired
+    private TestDataFactory testData;
+
     @Test
     @DisplayName("Generates an id when an account is saved")
     void shouldGenerateIdWhenAccountIsPersisted() {
-        var account = new Account("John Doe", VALID_DOCUMENT);
+        var account = new Account(testData.createUser().getId(), "John Doe", VALID_DOCUMENT);
 
         // saveAndFlush força o INSERT agora, então o id gerado pelo AUTO_INCREMENT já volta preenchido.
         var savedAccount = accountRepository.saveAndFlush(account);
@@ -46,7 +50,7 @@ class AccountRepositoryTest {
     @Test
     @DisplayName("Finds a saved account by id")
     void shouldFindAccountById() {
-        var savedAccount = accountRepository.saveAndFlush(new Account("John Doe", VALID_DOCUMENT));
+        var savedAccount = accountRepository.saveAndFlush(new Account(testData.createUser().getId(), "John Doe", VALID_DOCUMENT));
 
         var found = accountRepository.findById(savedAccount.getId());
 
@@ -64,7 +68,7 @@ class AccountRepositoryTest {
     @Test
     @DisplayName("Reports true for a CPF that is already registered")
     void shouldReportExistingDocument() {
-        accountRepository.saveAndFlush(new Account("John Doe", VALID_DOCUMENT));
+        accountRepository.saveAndFlush(new Account(testData.createUser().getId(), "John Doe", VALID_DOCUMENT));
 
         assertThat(accountRepository.existsByDocument(VALID_DOCUMENT)).isTrue();
     }
@@ -78,8 +82,8 @@ class AccountRepositoryTest {
     @Test
     @DisplayName("Database rejects two accounts with the same CPF")
     void shouldRejectDuplicateDocuments() {
-        accountRepository.saveAndFlush(new Account("John Doe", VALID_DOCUMENT));
-        var duplicate = new Account("Jane Doe", VALID_DOCUMENT);
+        accountRepository.saveAndFlush(new Account(testData.createUser().getId(), "John Doe", VALID_DOCUMENT));
+        var duplicate = new Account(testData.createUser().getId(), "Jane Doe", VALID_DOCUMENT);
 
         // Quem barra aqui é a UNIQUE KEY uk_document do banco, não o código Java.
         assertThatThrownBy(() -> accountRepository.saveAndFlush(duplicate))
@@ -99,11 +103,60 @@ class AccountRepositoryTest {
     @Test
     @DisplayName("A new account is CUSTOMER and not CASH")
     void shouldReportNewAccountAsCustomer() {
-        var savedAccount = accountRepository.saveAndFlush(new Account("John Doe", VALID_DOCUMENT));
+        var savedAccount = accountRepository.saveAndFlush(new Account(testData.createUser().getId(), "John Doe", VALID_DOCUMENT));
 
         var accountId = savedAccount.getId();
 
         assertThat(accountRepository.existsByIdAndAccountType(accountId, AccountType.CUSTOMER)).isTrue();
         assertThat(accountRepository.existsByIdAndAccountType(accountId, AccountType.CASH)).isFalse();
+    }
+
+    @Test
+    @DisplayName("Finds an account by id only together with its owner")
+    void shouldFindAccountByIdAndOwner() {
+        var owner = testData.createUser();
+        var otherUser = testData.createUser();
+        var account = accountRepository.saveAndFlush(new Account(owner.getId(), "John Doe", VALID_DOCUMENT));
+
+        assertThat(accountRepository.findByIdAndUserId(account.getId(), owner.getId())).isPresent();
+        assertThat(accountRepository.findByIdAndUserId(account.getId(), otherUser.getId())).isEmpty();
+    }
+
+    @Test
+    @DisplayName("Finds the account of a user and reports whether the user already has one")
+    void shouldFindAccountByOwner() {
+        var owner = testData.createUser();
+        var userWithoutAccount = testData.createUser();
+        var account = accountRepository.saveAndFlush(new Account(owner.getId(), "John Doe", VALID_DOCUMENT));
+
+        assertThat(accountRepository.findByUserId(owner.getId()))
+                .isPresent()
+                .get()
+                .extracting(Account::getId)
+                .isEqualTo(account.getId());
+        assertThat(accountRepository.existsByUserId(owner.getId())).isTrue();
+        assertThat(accountRepository.existsByUserId(userWithoutAccount.getId())).isFalse();
+    }
+
+    @Test
+    @DisplayName("Database rejects a second account for the same user")
+    void shouldRejectSecondAccountForSameUser() {
+        var owner = testData.createUser();
+        accountRepository.saveAndFlush(new Account(owner.getId(), "John Doe", VALID_DOCUMENT));
+        var second = new Account(owner.getId(), "John Doe", "88461276094");
+
+        // Quem barra aqui e a UNIQUE uk_accounts_user da V8.
+        assertThatThrownBy(() -> accountRepository.saveAndFlush(second))
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    @DisplayName("Database rejects a customer account without an owner")
+    void shouldRejectCustomerAccountWithoutOwner() {
+        var orphan = new Account(null, "John Doe", VALID_DOCUMENT);
+
+        // Quem barra aqui e a CHECK ck_accounts_owner da V8.
+        assertThatThrownBy(() -> accountRepository.saveAndFlush(orphan))
+                .isInstanceOf(DataIntegrityViolationException.class);
     }
 }

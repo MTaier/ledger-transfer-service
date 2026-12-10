@@ -8,6 +8,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.UncategorizedSQLException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 
@@ -20,6 +21,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 // que pode ser consultado com SELECT como qualquer outra tabela.
 @Import(TestcontainersConfiguration.class)
 @SpringBootTest
+// Os testes que tentam inserir linhas rodam numa transacao desfeita no fim,
+// para nao deixar usuarios ou contas para os outros testes.
+@Transactional
 class FlywayMigrationTest {
 
     @Autowired
@@ -194,7 +198,7 @@ class FlywayMigrationTest {
     }
 
     @Test
-    @DisplayName("All foreign keys of transfers and ledger_entries exist")
+    @DisplayName("All foreign keys of accounts, transfers and ledger_entries exist")
     void allForeignKeysShouldBeCreatedByFlyway() {
         List<String> foreignKeys = jdbcTemplate.queryForList(
                 """
@@ -203,6 +207,7 @@ class FlywayMigrationTest {
                 WHERE TABLE_SCHEMA = DATABASE()
                     AND REFERENCED_TABLE_NAME IS NOT NULL
                     AND CONSTRAINT_NAME IN (
+                        'fk_accounts_user',
                         'fk_transfers_from_account',
                         'fk_transfers_to_account',
                         'fk_ledger_entries_transfer',
@@ -213,6 +218,7 @@ class FlywayMigrationTest {
         );
 
         assertThat(foreignKeys).containsExactlyInAnyOrder(
+                "fk_accounts_user",
                 "fk_transfers_from_account",
                 "fk_transfers_to_account",
                 "fk_ledger_entries_transfer",
@@ -258,9 +264,10 @@ class FlywayMigrationTest {
     void shouldRejectCustomerAccountWithoutDocument() {
         assertThatThrownBy(() -> jdbcTemplate.update(
                 """
-                INSERT INTO accounts (owner_name, status, account_type)
-                VALUES ('Test Customer', 'ACTIVE', 'CUSTOMER')
-                """
+                INSERT INTO accounts (user_id, owner_name, status, account_type)
+                VALUES (?, 'Test Customer', 'ACTIVE', 'CUSTOMER')
+                """,
+                insertUser("no-document@test.com")
         )).isInstanceOf(UncategorizedSQLException.class)
                 .hasMessageContaining("ck_accounts_customer_has_document");
     }
@@ -274,6 +281,135 @@ class FlywayMigrationTest {
                 VALUES ('Invalid Account', 'ACTIVE', 'UNKNOWN')
                 """
         )).isInstanceOf(UncategorizedSQLException.class)
-                .hasMessageContaining("ck_accounts_type");
+                .hasMessageContaining("Check constraint");
+
+        // Desde a V8 um tipo desconhecido tambem viola a ck_accounts_owner, e o MySQL
+        // pode citar qualquer uma das duas no erro. Por isso a regra do tipo e conferida aqui.
+        String clause = jdbcTemplate.queryForObject("""
+                SELECT CHECK_CLAUSE FROM INFORMATION_SCHEMA.CHECK_CONSTRAINTS
+                WHERE CONSTRAINT_SCHEMA = DATABASE() AND CONSTRAINT_NAME = 'ck_accounts_type'
+                """, String.class);
+
+        assertThat(clause).contains("CUSTOMER").contains("CASH");
+    }
+
+    @Test
+    @DisplayName("users table has exactly the expected columns, all NOT NULL")
+    void usersTableHasExpectedColumns() {
+        List<String> columns = jdbcTemplate.queryForList("""
+                SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users'
+                """, String.class);
+
+        List<String> notNullColumns = jdbcTemplate.queryForList("""
+                SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND IS_NULLABLE = 'NO'
+                """, String.class);
+
+        assertThat(columns).containsExactlyInAnyOrder("id", "email", "hash_password", "created_at");
+        assertThat(notNullColumns).containsExactlyInAnyOrder("id", "email", "hash_password", "created_at");
+    }
+
+    @Test
+    @DisplayName("users.email has a unique index")
+    void emailShouldHaveUniqueIndex() {
+        String indexedColumn = jdbcTemplate.queryForObject("""
+                SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.STATISTICS
+                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND INDEX_NAME = 'uk_users_email'
+                """, String.class);
+
+        Integer nonUnique = jdbcTemplate.queryForObject("""
+                SELECT NON_UNIQUE FROM INFORMATION_SCHEMA.STATISTICS
+                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND INDEX_NAME = 'uk_users_email'
+                """, Integer.class);
+
+        assertThat(indexedColumn).isEqualTo("email");
+        assertThat(nonUnique).isZero();
+    }
+
+    @Test
+    @DisplayName("accounts.user_id is a nullable BIGINT with a unique index")
+    void userIdShouldBeNullableAndUnique() {
+        String columnType = jdbcTemplate.queryForObject("""
+                SELECT COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'accounts' AND COLUMN_NAME = 'user_id'
+                """, String.class);
+
+        String nullable = jdbcTemplate.queryForObject("""
+                SELECT IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'accounts' AND COLUMN_NAME = 'user_id'
+                """, String.class);
+
+        Integer nonUnique = jdbcTemplate.queryForObject("""
+                SELECT NON_UNIQUE FROM INFORMATION_SCHEMA.STATISTICS
+                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'accounts' AND INDEX_NAME = 'uk_accounts_user'
+                """, Integer.class);
+
+        // Nulo so para a conta caixa: a CHECK ck_accounts_owner garante o resto.
+        assertThat(columnType).isEqualTo("bigint");
+        assertThat(nullable).isEqualTo("YES");
+        assertThat(nonUnique).isZero();
+    }
+
+    @Test
+    @DisplayName("The CASH account created by the migration has no owner")
+    void cashAccountShouldHaveNoOwner() {
+        Integer cashWithOwner = jdbcTemplate.queryForObject("""
+                SELECT COUNT(*) FROM accounts
+                WHERE account_type = 'CASH' AND user_id IS NOT NULL
+                """, Integer.class);
+
+        assertThat(cashWithOwner).isZero();
+    }
+
+    @Test
+    @DisplayName("The database rejects a CUSTOMER account without an owner")
+    void shouldRejectCustomerAccountWithoutOwner() {
+        assertThatThrownBy(() -> jdbcTemplate.update(
+                """
+                INSERT INTO accounts (owner_name, document, status, account_type)
+                VALUES ('Test Customer', '88461276094', 'ACTIVE', 'CUSTOMER')
+                """
+        )).isInstanceOf(UncategorizedSQLException.class)
+                .hasMessageContaining("ck_accounts_owner");
+    }
+
+    @Test
+    @DisplayName("The database rejects a CASH account with an owner")
+    void shouldRejectCashAccountWithOwner() {
+        assertThatThrownBy(() -> jdbcTemplate.update(
+                """
+                INSERT INTO accounts (user_id, owner_name, status, account_type)
+                VALUES (?, 'Second Cash', 'ACTIVE', 'CASH')
+                """,
+                insertUser("cash-owner@test.com")
+        )).isInstanceOf(UncategorizedSQLException.class)
+                .hasMessageContaining("ck_accounts_owner");
+    }
+
+    @Test
+    @DisplayName("The database rejects an account whose owner does not exist")
+    void shouldRejectAccountWithUnknownOwner() {
+        assertThatThrownBy(() -> jdbcTemplate.update(
+                """
+                INSERT INTO accounts (user_id, owner_name, document, status, account_type)
+                VALUES (999999, 'Test Customer', '88461276094', 'ACTIVE', 'CUSTOMER')
+                """
+        )).hasMessageContaining("fk_accounts_user");
+    }
+
+    @Test
+    @DisplayName("The database rejects two users with the same email")
+    void shouldRejectDuplicateEmail() {
+        insertUser("same@test.com");
+
+        assertThatThrownBy(() -> insertUser("same@test.com"))
+                .hasMessageContaining("uk_users_email");
+    }
+
+    // Insere um usuario direto pelo SQL e devolve o id gerado.
+    private Long insertUser(String email) {
+        jdbcTemplate.update("INSERT INTO users (email, hash_password) VALUES (?, 'hash')", email);
+        return jdbcTemplate.queryForObject("SELECT id FROM users WHERE email = ?", Long.class, email);
     }
 }

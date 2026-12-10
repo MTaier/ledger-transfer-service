@@ -1,6 +1,7 @@
 package com.springboot.accounts_service.service;
 
 import com.springboot.accounts_service.TestcontainersConfiguration;
+import com.springboot.accounts_service.support.TestDataFactory;
 import com.springboot.accounts_service.model.account.Account;
 import com.springboot.accounts_service.model.account.AccountType;
 import com.springboot.accounts_service.model.transfer.dto.DepositEntry;
@@ -29,7 +30,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 @SpringBootTest
-@Import(TestcontainersConfiguration.class)
+@Import({TestcontainersConfiguration.class, TestDataFactory.class})
 class TransferConcurrencyTest {
 
     private static final int TRANSFERS = 50;
@@ -41,6 +42,9 @@ class TransferConcurrencyTest {
     private AccountRepository accountRepository;
 
     @Autowired
+    private TestDataFactory testData;
+
+    @Autowired
     private TransferRepository transferRepository;
 
     @Autowired
@@ -50,16 +54,16 @@ class TransferConcurrencyTest {
     void cleanUp() {
         ledgerEntryRepository.deleteAll();
         transferRepository.deleteAll();
-        accountRepository.deleteByAccountType(AccountType.CUSTOMER);
+        testData.deleteCustomerAccountsAndUsers();
     }
 
     @Test
     @DisplayName("50 parallel transfers of 10.00 from an account with 100.00: exactly 10 succeed and the balance never goes negative")
     void shouldNeverOverdraftWithParallelTransfers() throws InterruptedException {
-        var source = accountRepository.save(new Account("John Doe", "88461276094"));
-        var destination = accountRepository.save(new Account("Jane Doe", "12345678909"));
+        var source = testData.createAccount("John Doe", "88461276094");
+        var destination = testData.createAccount("Jane Doe", "12345678909");
 
-        transferService.createDeposit(source.getId(), new DepositEntry(new BigDecimal("100.00")));
+        transferService.createDeposit(source.getUserId(), source.getId(), new DepositEntry(new BigDecimal("100.00")));
 
         var completed = new AtomicInteger();
         var rejected = new AtomicInteger();
@@ -77,6 +81,7 @@ class TransferConcurrencyTest {
                 try {
                     startGate.await();
                     transferService.createTransfer(
+                            source.getUserId(),
                             UUID.randomUUID(),
                             new TransferEntry(source.getId(), destination.getId(), new BigDecimal("10.00")),
                             "a".repeat(64));
@@ -112,13 +117,13 @@ class TransferConcurrencyTest {
     @Test
     @DisplayName("Crossed parallel transfers (A to B and B to A) all complete without deadlock and the balances add up")
     void shouldNotDeadlockWithCrossedParallelTransfers() throws InterruptedException {
-        var accountA = accountRepository.save(new Account("John Doe", "88461276094"));
-        var accountB = accountRepository.save(new Account("Jane Doe", "12345678909"));
+        var accountA = testData.createAccount("John Doe", "88461276094");
+        var accountB = testData.createAccount("Jane Doe", "12345678909");
 
         // Saldo de sobra nas duas contas: aqui nenhuma transferencia deve ser recusada,
         // entao qualquer falha so pode vir de deadlock ou timeout.
-        transferService.createDeposit(accountA.getId(), new DepositEntry(new BigDecimal("1000.00")));
-        transferService.createDeposit(accountB.getId(), new DepositEntry(new BigDecimal("1000.00")));
+        transferService.createDeposit(accountA.getUserId(), accountA.getId(), new DepositEntry(new BigDecimal("1000.00")));
+        transferService.createDeposit(accountB.getUserId(), accountB.getId(), new DepositEntry(new BigDecimal("1000.00")));
 
         var completed = new AtomicInteger();
         Queue<Throwable> unexpectedErrors = new ConcurrentLinkedQueue<>();
@@ -135,11 +140,12 @@ class TransferConcurrencyTest {
             var fromA = i % 2 == 0;
             var from = fromA ? accountA.getId() : accountB.getId();
             var to = fromA ? accountB.getId() : accountA.getId();
+            var owner = fromA ? accountA.getUserId() : accountB.getUserId();
 
             executor.submit(() -> {
                 try {
                     startGate.await();
-                    transferService.createTransfer(UUID.randomUUID(), new TransferEntry(from, to, new BigDecimal("10.00")), "a".repeat(64));
+                    transferService.createTransfer(owner, UUID.randomUUID(), new TransferEntry(from, to, new BigDecimal("10.00")), "a".repeat(64));
                     completed.incrementAndGet();
                 } catch (Throwable e) {
                     unexpectedErrors.add(e);

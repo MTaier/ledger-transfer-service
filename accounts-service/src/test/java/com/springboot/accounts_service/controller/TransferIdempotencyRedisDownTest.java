@@ -2,6 +2,7 @@ package com.springboot.accounts_service.controller;
 
 import com.jayway.jsonpath.JsonPath;
 import com.springboot.accounts_service.TestcontainersConfiguration;
+import com.springboot.accounts_service.support.TestDataFactory;
 import com.springboot.accounts_service.model.account.Account;
 import com.springboot.accounts_service.model.account.AccountType;
 import com.springboot.accounts_service.model.transfer.dto.DepositEntry;
@@ -27,6 +28,7 @@ import org.springframework.test.web.servlet.MvcResult;
 import java.math.BigDecimal;
 import java.util.UUID;
 
+import static com.springboot.accounts_service.support.AuthTestSupport.asOwnerOf;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -36,7 +38,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 // simulando o Redis fora do ar. O banco continua de verdade.
 @SpringBootTest
 @AutoConfigureMockMvc
-@Import(TestcontainersConfiguration.class)
+@Import({TestcontainersConfiguration.class, TestDataFactory.class})
 class TransferIdempotencyRedisDownTest {
 
     @Autowired
@@ -47,6 +49,9 @@ class TransferIdempotencyRedisDownTest {
 
     @Autowired
     private AccountRepository accountRepository;
+
+    @Autowired
+    private TestDataFactory testData;
 
     @Autowired
     private TransferRepository transferRepository;
@@ -67,19 +72,19 @@ class TransferIdempotencyRedisDownTest {
     void cleanUp() {
         ledgerEntryRepository.deleteAll();
         transferRepository.deleteAll();
-        accountRepository.deleteByAccountType(AccountType.CUSTOMER);
+        testData.deleteCustomerAccountsAndUsers();
     }
 
     @Test
     @DisplayName("With Redis down, a repeated Idempotency-Key still returns the original transfer and never duplicates it")
     void shouldStayIdempotentWhenRedisIsDown() throws Exception {
-        var source = accountRepository.save(new Account("John Doe", "88461276094"));
-        var destination = accountRepository.save(new Account("Jane Doe", "12345678909"));
-        transferService.createDeposit(source.getId(), new DepositEntry(new BigDecimal("100.00")));
+        var source = testData.createAccount("John Doe", "88461276094");
+        var destination = testData.createAccount("Jane Doe", "12345678909");
+        transferService.createDeposit(source.getUserId(), source.getId(), new DepositEntry(new BigDecimal("100.00")));
         var key = UUID.randomUUID();
 
-        var first = postTransfer(key, source.getId(), destination.getId(), "50.00");
-        var second = postTransfer(key, source.getId(), destination.getId(), "50.00");
+        var first = postTransfer(key, source, destination.getId(), "50.00");
+        var second = postTransfer(key, source, destination.getId(), "50.00");
 
         assertThat(readId(second)).as("same transfer returned").isEqualTo(readId(first));
 
@@ -92,14 +97,15 @@ class TransferIdempotencyRedisDownTest {
     @Test
     @DisplayName("With Redis down, a repeated Idempotency-Key with a different body still returns 422")
     void shouldStillRejectDifferentBodyWhenRedisIsDown() throws Exception {
-        var source = accountRepository.save(new Account("John Doe", "88461276094"));
-        var destination = accountRepository.save(new Account("Jane Doe", "12345678909"));
-        transferService.createDeposit(source.getId(), new DepositEntry(new BigDecimal("100.00")));
+        var source = testData.createAccount("John Doe", "88461276094");
+        var destination = testData.createAccount("Jane Doe", "12345678909");
+        transferService.createDeposit(source.getUserId(), source.getId(), new DepositEntry(new BigDecimal("100.00")));
         var key = UUID.randomUUID();
 
-        postTransfer(key, source.getId(), destination.getId(), "50.00");
+        postTransfer(key, source, destination.getId(), "50.00");
 
         mockMvc.perform(post("/transfers")
+                        .with(asOwnerOf(source))
                         .header("Idempotency-Key", key.toString())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
@@ -110,13 +116,14 @@ class TransferIdempotencyRedisDownTest {
         assertThat(transferRepository.count()).as("transfers in the database").isEqualTo(2);
     }
 
-    private MvcResult postTransfer(UUID key, Long from, Long to, String amount) throws Exception {
+    private MvcResult postTransfer(UUID key, Account from, Long to, String amount) throws Exception {
         return mockMvc.perform(post("/transfers")
+                        .with(asOwnerOf(from))
                         .header("Idempotency-Key", key.toString())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                             {"fromAccountId": %d, "toAccountId": %d, "amount": %s}
-                            """.formatted(from, to, amount)))
+                            """.formatted(from.getId(), to, amount)))
                 .andExpect(status().isCreated())
                 .andReturn();
     }

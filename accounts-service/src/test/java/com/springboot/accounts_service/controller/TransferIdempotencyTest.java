@@ -2,6 +2,7 @@ package com.springboot.accounts_service.controller;
 
 import com.jayway.jsonpath.JsonPath;
 import com.springboot.accounts_service.TestcontainersConfiguration;
+import com.springboot.accounts_service.support.TestDataFactory;
 import com.springboot.accounts_service.model.account.Account;
 import com.springboot.accounts_service.model.account.AccountType;
 import com.springboot.accounts_service.model.transfer.Transfer;
@@ -33,6 +34,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
+import static com.springboot.accounts_service.support.AuthTestSupport.asOwnerOf;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
@@ -41,7 +43,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 // como em producao, para a repeticao encontrar a transferencia anterior.
 @SpringBootTest
 @AutoConfigureMockMvc
-@Import(TestcontainersConfiguration.class)
+@Import({TestcontainersConfiguration.class, TestDataFactory.class})
 class TransferIdempotencyTest {
 
     private static final int PARALLEL_REQUESTS = 20;
@@ -59,6 +61,9 @@ class TransferIdempotencyTest {
     private AccountRepository accountRepository;
 
     @Autowired
+    private TestDataFactory testData;
+
+    @Autowired
     private TransferRepository transferRepository;
 
     @Autowired
@@ -71,17 +76,17 @@ class TransferIdempotencyTest {
     void cleanUp() {
         ledgerEntryRepository.deleteAll();
         transferRepository.deleteAll();
-        accountRepository.deleteByAccountType(AccountType.CUSTOMER);
+        testData.deleteCustomerAccountsAndUsers();
     }
 
     @Test
     @DisplayName("New Idempotency-Key: creates the transfer, stores the key in the database and caches it in Redis")
     void shouldCreateTransferForNewKey() throws Exception {
         var source = createAccountWithBalance("John Doe", "88461276094", "100.00");
-        var destination = accountRepository.save(new Account("Jane Doe", "12345678909"));
+        var destination = testData.createAccount("Jane Doe", "12345678909");
         var key = UUID.randomUUID();
 
-        var result = postTransfer(key, source.getId(), destination.getId(), "50.00")
+        var result = postTransfer(key, source, destination.getId(), "50.00")
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.status").value("COMPLETED"))
                 .andReturn();
@@ -104,15 +109,15 @@ class TransferIdempotencyTest {
     @DisplayName("Same Idempotency-Key and same body: returns the original transfer and moves the money only once")
     void shouldReturnOriginalTransferWhenRepeatedWithSameBody() throws Exception {
         var source = createAccountWithBalance("John Doe", "88461276094", "100.00");
-        var destination = accountRepository.save(new Account("Jane Doe", "12345678909"));
+        var destination = testData.createAccount("Jane Doe", "12345678909");
         var key = UUID.randomUUID();
 
-        var first = postTransfer(key, source.getId(), destination.getId(), "50.00")
+        var first = postTransfer(key, source, destination.getId(), "50.00")
                 .andExpect(status().isCreated())
                 .andReturn();
 
         // Mesmo valor escrito de outro jeito: continua sendo o mesmo pedido.
-        var second = postTransfer(key, source.getId(), destination.getId(), "50")
+        var second = postTransfer(key, source, destination.getId(), "50")
                 .andExpect(status().isCreated())
                 .andReturn();
 
@@ -135,13 +140,13 @@ class TransferIdempotencyTest {
     @DisplayName("Same Idempotency-Key and different body: returns 422 and creates nothing")
     void shouldRejectRepeatedKeyWithDifferentBody() throws Exception {
         var source = createAccountWithBalance("John Doe", "88461276094", "100.00");
-        var destination = accountRepository.save(new Account("Jane Doe", "12345678909"));
+        var destination = testData.createAccount("Jane Doe", "12345678909");
         var key = UUID.randomUUID();
 
-        postTransfer(key, source.getId(), destination.getId(), "50.00")
+        postTransfer(key, source, destination.getId(), "50.00")
                 .andExpect(status().isCreated());
 
-        postTransfer(key, source.getId(), destination.getId(), "70.00")
+        postTransfer(key, source, destination.getId(), "70.00")
                 .andExpect(status().isUnprocessableContent())
                 .andExpect(jsonPath("$.title").value("Idempotency-Key reused"))
                 .andExpect(jsonPath("$.detail").value("The Idempotency-Key has already been used with a different request."));
@@ -155,7 +160,7 @@ class TransferIdempotencyTest {
     @DisplayName("Same Idempotency-Key sent in parallel: only one transfer is created and every request gets it")
     void shouldCreateOnlyOneTransferWhenSameKeyArrivesInParallel() throws InterruptedException {
         var source = createAccountWithBalance("John Doe", "88461276094", "1000.00");
-        var destination = accountRepository.save(new Account("Jane Doe", "12345678909"));
+        var destination = testData.createAccount("Jane Doe", "12345678909");
         var key = UUID.randomUUID();
         var request = new TransferEntry(source.getId(), destination.getId(), new BigDecimal("10.00"));
 
@@ -170,7 +175,7 @@ class TransferIdempotencyTest {
             executor.submit(() -> {
                 try {
                     startGate.await();
-                    Transfer transfer = idempotencyService.createTransfer(key, request);
+                    Transfer transfer = idempotencyService.createTransfer(source.getUserId(), key, request);
                     returnedIds.add(transfer.getId());
                 } catch (Throwable e) {
                     unexpectedErrors.add(e);
@@ -198,18 +203,19 @@ class TransferIdempotencyTest {
     }
 
     private Account createAccountWithBalance(String name, String document, String amount) {
-        var account = accountRepository.save(new Account(name, document));
-        transferService.createDeposit(account.getId(), new DepositEntry(new BigDecimal(amount)));
+        var account = testData.createAccount(name, document);
+        transferService.createDeposit(account.getUserId(), account.getId(), new DepositEntry(new BigDecimal(amount)));
         return account;
     }
 
-    private ResultActions postTransfer(UUID key, Long from, Long to, String amount) throws Exception {
+    private ResultActions postTransfer(UUID key, Account from, Long to, String amount) throws Exception {
         return mockMvc.perform(post("/transfers")
+                .with(asOwnerOf(from))
                 .header("Idempotency-Key", key.toString())
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""
                     {"fromAccountId": %d, "toAccountId": %d, "amount": %s}
-                    """.formatted(from, to, amount)));
+                    """.formatted(from.getId(), to, amount)));
     }
 
     private static Long readId(String json) {

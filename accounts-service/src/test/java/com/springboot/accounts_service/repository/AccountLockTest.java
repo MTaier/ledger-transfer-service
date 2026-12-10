@@ -1,6 +1,7 @@
 package com.springboot.accounts_service.repository;
 
 import com.springboot.accounts_service.TestcontainersConfiguration;
+import com.springboot.accounts_service.support.TestDataFactory;
 import com.springboot.accounts_service.model.account.Account;
 import com.springboot.accounts_service.model.account.AccountType;
 import org.junit.jupiter.api.AfterEach;
@@ -25,7 +26,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * le a tabela performance_schema.data_locks enquanto ela ainda esta ativa.
  */
 @SpringBootTest
-@Import(TestcontainersConfiguration.class)
+@Import({TestcontainersConfiguration.class, TestDataFactory.class})
 class AccountLockTest {
 
     // Uma linha de performance_schema.data_locks.
@@ -36,6 +37,9 @@ class AccountLockTest {
     private AccountRepository accountRepository;
 
     @Autowired
+    private TestDataFactory testData;
+
+    @Autowired
     private TransactionTemplate transactionTemplate;
 
     @Autowired
@@ -43,13 +47,13 @@ class AccountLockTest {
 
     @AfterEach
     void cleanUp() {
-        accountRepository.deleteByAccountType(AccountType.CUSTOMER);
+        testData.deleteCustomerAccountsAndUsers();
     }
 
     @Test
     @DisplayName("Locking an existing account takes a single record lock on the primary key, with no gap lock")
     void shouldLockOnlyTheAccountRowWhenItExists() {
-        var account = accountRepository.save(new Account("John Doe", "88461276094"));
+        var account = testData.createAccount("John Doe", "88461276094");
 
         var locks = transactionTemplate.execute(status -> {
             accountRepository.findCustomerByIdForUpdate(account.getId());
@@ -64,7 +68,7 @@ class AccountLockTest {
     @Test
     @DisplayName("Locking a missing account takes a gap lock instead of a record lock")
     void shouldTakeAGapLockWhenTheAccountDoesNotExist() {
-        var account = accountRepository.save(new Account("John Doe", "88461276094"));
+        var account = testData.createAccount("John Doe", "88461276094");
         var missingId = account.getId() + 1000;
 
         var locks = transactionTemplate.execute(status -> {
