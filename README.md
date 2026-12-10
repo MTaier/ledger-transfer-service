@@ -4,7 +4,7 @@
 
 API de conta digital em Java e Spring Boot, construída para praticar os problemas reais de um sistema financeiro: ledger de lançamentos, transferências atômicas, concorrência, idempotência e eventos com outbox e Kafka.
 
-> **Status:** em desenvolvimento. Contas, ledger, transferências atômicas com todas as regras de negócio, depósitos pela conta caixa, consulta de saldo, transferências concorrentes com lock pessimista e transferências idempotentes com o header `Idempotency-Key` estão prontos e testados. Eventos são a próxima etapa (veja o [roadmap](#roadmap)).
+> **Status:** em desenvolvimento. Contas, ledger, transferências atômicas com todas as regras de negócio, depósitos pela conta caixa, consulta de saldo, transferências concorrentes com lock pessimista, transferências idempotentes com o header `Idempotency-Key` e autenticação com JWT, em que cada usuário só enxerga a própria conta, estão prontos e testados. Eventos são a próxima etapa (veja o [roadmap](#roadmap)).
 
 ## Stack
 
@@ -15,6 +15,7 @@ API de conta digital em Java e Spring Boot, construída para praticar os problem
 | Banco de dados | MySQL 8.4 (InnoDB) |
 | Migrations | Flyway |
 | Cache | Redis 7 (atalho da idempotência) |
+| Segurança | Spring Security com JWT (HS256, `oauth2-resource-server`) e senhas com BCrypt |
 | Testes | JUnit 5, Mockito, AssertJ, MockMvc e Testcontainers |
 | Build e CI | Maven Wrapper e GitHub Actions |
 
@@ -29,8 +30,8 @@ conta-digital/
         ├── controller/         endpoints REST
         ├── service/            regras de negócio
         ├── repository/         acesso a dados (Spring Data JPA)
-        ├── model/              entidades, DTOs e exceções de cada domínio (account, transfer, ledger) e validação de CPF
-        └── infra/              tratador global de erros e segurança
+        ├── model/              entidades, DTOs e exceções de cada domínio (user, account, transfer, ledger) e validação de CPF
+        └── infra/              tratador global de erros e segurança (JWT, login e respostas 401/403)
 ```
 
 Os testes em `src/test` espelham os mesmos pacotes.
@@ -39,13 +40,15 @@ Os testes em `src/test` espelham os mesmos pacotes.
 
 **Pré-requisitos:** Java 21 e Docker.
 
-1. Copie o arquivo de variáveis e defina a senha do banco:
+1. Copie o arquivo de variáveis e defina a senha do banco e o segredo do token:
 
    ```bash
    cp .env.example .env
    ```
 
    O compose cria apenas o usuário `root` do MySQL, então use `DB_USERNAME=root` e a senha que preferir em `DB_PASSWORD`.
+
+   `JWT_SECRET` é o segredo que assina os tokens. Ele é obrigatório, não tem valor padrão e precisa ter pelo menos 32 bytes; sem ele, a aplicação não sobe. Para gerar um aleatório, use `openssl rand -base64 32`.
 
 2. Suba o MySQL e o Redis:
 
@@ -57,19 +60,19 @@ Os testes em `src/test` espelham os mesmos pacotes.
 
    ```powershell
    # PowerShell (Windows)
-   $env:DB_USERNAME="root"; $env:DB_PASSWORD="sua-senha"
+   $env:DB_USERNAME="root"; $env:DB_PASSWORD="sua-senha"; $env:JWT_SECRET="seu-segredo-com-pelo-menos-32-bytes"
    cd accounts-service
    .\mvnw.cmd spring-boot:run
    ```
 
    ```bash
    # Linux / macOS
-   export DB_USERNAME=root DB_PASSWORD=sua-senha
+   export DB_USERNAME=root DB_PASSWORD=sua-senha JWT_SECRET=seu-segredo-com-pelo-menos-32-bytes
    cd accounts-service
    ./mvnw spring-boot:run
    ```
 
-A API sobe em `http://localhost:8081`. O Flyway cria as tabelas na primeira execução.
+A API sobe em `http://localhost:8081`. O Flyway cria as tabelas na primeira execução. Se você já tinha um banco de antes da autenticação, recrie-o (`docker compose down -v` e `docker compose up -d`): as contas antigas não têm dono, e a migration `V8` não aceita conta de cliente sem usuário.
 
 O endereço do Redis vem de `REDIS_HOST` e `REDIS_PORT`. Elas são opcionais: sem elas, a aplicação usa `localhost:6379`, que é o Redis do compose. Para conferir se a aplicação está no ar e conectada ao banco, abra `http://localhost:8081/actuator/health`; o status deve ser `UP`. O Redis fica de fora desse status de propósito (veja [Idempotência com o Redis fora do ar](#decisões-de-projeto)); para conferir o Redis, use `docker exec app_redis redis-cli ping`, que responde `PONG`.
 
@@ -84,7 +87,7 @@ cd accounts-service
 
 | Tipo | O que cobre |
 | --- | --- |
-| Unitário | Validação e normalização de CPF; leitura do endereço do Redis pelas variáveis de ambiente, com o Redis do compose como padrão; validação do valor da transferência e do depósito nos DTOs; regras dos services (contas, saldo, transferências e depósitos) com os repositories simulados |
+| Unitário | Cadastro de usuário (senha codificada, e-mail repetido, inclusive na corrida pelo `UNIQUE`); validação e normalização de CPF; leitura do endereço do Redis pelas variáveis de ambiente, com o Redis do compose como padrão; validação do valor da transferência e do depósito nos DTOs; regras dos services (contas, saldo, transferências e depósitos) com os repositories simulados |
 | Integração (Redis) | Leitura e gravação num Redis real, criado pelo Testcontainers; o Redis fora do status geral do health |
 | Integração (banco) | Estrutura das tabelas após as migrations (chaves únicas, FKs e CHECKs, incluindo o tipo de conta e a conta caixa criada pela migration); operações dos repositories; cálculo do saldo pelo ledger |
 | Integração (atomicidade) | Uma falha simulada no meio da transferência não deixa transferência nem lançamento gravados |
@@ -93,16 +96,92 @@ cd accounts-service
 | Integração (idempotência) | Chave nova cria a transferência e grava a chave no banco e no Redis com 24 h de expiração; a repetição com o mesmo corpo (inclusive `50` no lugar de `50.00`) devolve a mesma transferência e o saldo muda uma vez só; a mesma chave com outro corpo responde `422`; 20 requisições simultâneas com a mesma chave criam uma única transferência e todas recebem o mesmo id |
 | Integração (Redis fora do ar) | Com o Redis simulado sempre falhando, a repetição continua devolvendo a mesma transferência e o corpo diferente continua dando `422`, tudo pelo banco |
 | Integração (timeout do lock) | Com a conta de origem trancada por outra transação, a transferência pela API desiste depois do tempo máximo e responde `409`, sem gravar nada |
+| Integração (segurança) | Rotas protegidas sem token, com token malformado, assinado com outro segredo ou expirado respondem `401` em ProblemDetail com o header `WWW-Authenticate: Bearer`; as rotas públicas continuam abertas; o fluxo completo de cadastro, login e uso do token; o `403` em ProblemDetail |
+| Integração (usuários e login) | Cadastro com a senha gravada só como hash BCrypt, e-mail repetido (`409`) e dados inválidos (`400`); login com o id do usuário no `sub` do token; senha errada e e-mail inexistente com a mesma resposta `401` |
+| Integração (dono da conta) | Segunda conta do mesmo usuário (`409`); conta, saldo e depósito de outro usuário respondem `404`; transferência para a conta de outra pessoa é aceita e a partir dela é recusada; a transferência só é visível para a origem e o destino; a `Idempotency-Key` de um usuário não serve para outro |
 | Integração (API) | Endpoints de ponta a ponta, incluindo saldos após a transferência e o depósito, a conta caixa escondida, o header `Idempotency-Key` ausente ou inválido e, para cada regra, o status, o title e o detail do erro |
 
 O CI roda o mesmo `mvnw verify` a cada push na `main` e a cada pull request.
 
 ## API
 
+### Autenticação
+
+Quase todas as rotas exigem um token JWT. O fluxo é: cadastrar o usuário, fazer login, criar a conta com o token e usar o mesmo token nas demais chamadas.
+
+#### Cadastrar usuário
+
+```http
+POST /users
+Content-Type: application/json
+
+{
+  "email": "john@example.com",
+  "password": "senha-forte-123"
+}
+```
+
+Resposta `201 Created`:
+
+```json
+{
+  "id": 1,
+  "email": "john@example.com",
+  "createdAt": "2026-12-10T20:00:00"
+}
+```
+
+O e-mail precisa ser válido (até 254 caracteres) e a senha ter de 8 a 72 caracteres (72 bytes é o limite do BCrypt). A senha nunca é devolvida nem gravada: o banco guarda só o hash. Um e-mail já cadastrado responde `409 Email already exists`.
+
+#### Login
+
+```http
+POST /auth/login
+Content-Type: application/json
+
+{
+  "email": "john@example.com",
+  "password": "senha-forte-123"
+}
+```
+
+Resposta `200 OK`:
+
+```json
+{
+  "token": "eyJhbGciOiJIUzI1NiJ9...",
+  "type": "Bearer",
+  "expiresIn": 3600
+}
+```
+
+`expiresIn` está em segundos: o token vale 1 hora. Depois disso, é preciso fazer login de novo (não há refresh token). E-mail inexistente e senha errada respondem igual, `401 Invalid credentials`, para não revelar quais e-mails estão cadastrados.
+
+#### Usar o token
+
+Envie o token no header `Authorization` de todas as outras rotas:
+
+```http
+GET /accounts/me
+Authorization: Bearer eyJhbGciOiJIUzI1NiJ9...
+```
+
+| Rota | Acesso |
+| --- | --- |
+| `POST /users` | Pública |
+| `POST /auth/login` | Pública |
+| `GET /actuator/health` | Pública |
+| Todas as demais | Exigem `Authorization: Bearer <token>` |
+
+Sem o header, com um token malformado, expirado ou assinado com outro segredo, a resposta é `401 Unauthorized` em ProblemDetail, com o header `WWW-Authenticate: Bearer`. A API não usa sessão nem cookie: cada requisição se identifica pelo próprio token.
+
+Cada usuário só enxerga o que é dele. A conta, o saldo e os depósitos de outro usuário respondem `404`, como se não existissem (veja [Conta de outro usuário responde 404](#decisões-de-projeto)).
+
 ### Criar conta
 
 ```http
 POST /accounts
+Authorization: Bearer <token>
 Content-Type: application/json
 
 {
@@ -121,21 +200,23 @@ Resposta `201 Created`, com o header `Location: http://localhost:8081/accounts/1
 }
 ```
 
+A conta fica ligada ao usuário do token. Cada usuário pode ter uma conta só: uma segunda tentativa responde `409 Account already exists`.
+
+### Consultar a própria conta
+
+```http
+GET /accounts/me
+```
+
+Resposta `200 OK` com o mesmo formato acima, ou `404` se o usuário ainda não criou a conta. É por aqui que o cliente descobre o id da própria conta depois do login.
+
 ### Consultar conta
 
 ```http
 GET /accounts/{id}
 ```
 
-Resposta `200 OK` com o mesmo formato acima, ou `404` se a conta não existir.
-
-### Listar contas
-
-```http
-GET /accounts?page=0&size=10
-```
-
-Resposta `200 OK` paginada (10 itens por página por padrão). Só lista contas de cliente; a conta caixa nunca aparece.
+Resposta `200 OK` com o mesmo formato acima, ou `404` se a conta não existir ou não for do usuário do token.
 
 ### Consultar saldo
 
@@ -143,7 +224,7 @@ Resposta `200 OK` paginada (10 itens por página por padrão). Só lista contas 
 GET /accounts/{id}/balance
 ```
 
-Resposta `200 OK`, ou `404` se a conta não existir:
+Resposta `200 OK`, ou `404` se a conta não existir ou não for do usuário do token:
 
 ```json
 {
@@ -158,6 +239,7 @@ O saldo não é uma coluna: é calculado como a soma dos créditos menos a soma 
 
 ```http
 POST /transfers
+Authorization: Bearer <token>
 Content-Type: application/json
 Idempotency-Key: 3f2b8c1e-7a4d-4e5f-9b6a-1c2d3e4f5a6b
 
@@ -181,7 +263,7 @@ Resposta `201 Created`, com o header `Location: http://localhost:8081/transfers/
 }
 ```
 
-A transferência só é aceita se as duas contas existirem e estiverem ativas, forem diferentes e a origem tiver saldo suficiente. Ela grava, na mesma transação, o registro da transferência, um débito na origem e um crédito no destino. As duas contas ficam trancadas até o fim da transação, então transferências simultâneas da mesma conta passam uma de cada vez. Se uma conta continuar ocupada por mais de 5 segundos, a resposta é `409 Account temporarily unavailable`, e a requisição pode ser repetida.
+A conta de origem precisa ser do usuário do token; se não for, a resposta é `404 Source account not found.`, como se ela não existisse. O destino pode ser a conta de qualquer cliente. A transferência só é aceita se as duas contas existirem e estiverem ativas, forem diferentes e a origem tiver saldo suficiente. Ela grava, na mesma transação, o registro da transferência, um débito na origem e um crédito no destino. As duas contas ficam trancadas até o fim da transação, então transferências simultâneas da mesma conta passam uma de cada vez. Se uma conta continuar ocupada por mais de 5 segundos, a resposta é `409 Account temporarily unavailable`, e a requisição pode ser repetida.
 
 #### Idempotência
 
@@ -196,7 +278,7 @@ O header `Idempotency-Key` é obrigatório: um UUID gerado pelo cliente, um por 
 | Header ausente | `400 Missing required header` |
 | Header que não é UUID | `400 Invalid Idempotency-Key` |
 
-"Mesmo corpo" quer dizer o mesmo pedido, não o mesmo texto: `50` e `50.00`, ou os campos em outra ordem, contam como iguais. A chave fica registrada para sempre no banco, então a garantia não expira; o Redis guarda um atalho por 24 horas. Só transferências concluídas registram a chave: uma transferência recusada (por exemplo, por saldo insuficiente) pode ser repetida com a mesma chave e é avaliada de novo.
+"Mesmo corpo" quer dizer o mesmo pedido, não o mesmo texto: `50` e `50.00`, ou os campos em outra ordem, contam como iguais. A chave fica registrada para sempre no banco, então a garantia não expira; o Redis guarda um atalho por 24 horas. Só transferências concluídas registram a chave: uma transferência recusada (por exemplo, por saldo insuficiente) pode ser repetida com a mesma chave e é avaliada de novo. A chave é única no sistema todo e a comparação do corpo inclui o usuário, então uma chave já usada por outra pessoa responde `422`, e nunca devolve a transferência dela.
 
 ### Consultar transferência
 
@@ -204,7 +286,7 @@ O header `Idempotency-Key` é obrigatório: um UUID gerado pelo cliente, um por 
 GET /transfers/{id}
 ```
 
-Resposta `200 OK` com o mesmo formato acima, ou `404` se a transferência não existir.
+Resposta `200 OK` com o mesmo formato acima. Só quem é dono da conta de origem ou da conta de destino pode ver a transferência; para os demais, e para um id inexistente, a resposta é `404`.
 
 ### Depositar
 
@@ -219,7 +301,7 @@ Content-Type: application/json
 
 Resposta `201 Created` com o mesmo formato da transferência. O depósito é gravado como uma transferência da conta caixa para a conta `{id}`, então ele também pode ser consultado em `GET /transfers/{id}`.
 
-O valor segue as mesmas regras da transferência (positivo, com no máximo 2 casas decimais). A conta de destino precisa existir e estar ativa.
+O valor segue as mesmas regras da transferência (positivo, com no máximo 2 casas decimais). A conta de destino precisa existir, ser do usuário do token e estar ativa; a conta de outro usuário responde `404`.
 
 ### Erros
 
@@ -237,12 +319,17 @@ Todos os erros seguem o padrão **ProblemDetail** ([RFC 9457](https://www.rfc-ed
 
 | Situação | Status | Title |
 | --- | --- | --- |
-| Campo obrigatório vazio, nome longo demais ou CPF fora do formato | 400 | Invalid data (com a lista `errors` por campo) |
+| Campo obrigatório vazio, nome longo demais, CPF fora do formato, e-mail inválido ou senha fora do tamanho | 400 | Invalid data (com a lista `errors` por campo) |
 | Valor da transferência zero, negativo ou com mais de 2 casas decimais | 400 | Invalid data (com a lista `errors` por campo) |
 | CPF com dígitos verificadores inválidos | 400 | Invalid CPF |
 | CPF já cadastrado | 409 | CPF already registered |
-| Conta inexistente (ou o id da conta caixa) | 404 | Account not found |
-| Transferência inexistente | 404 | Transfer not found |
+| E-mail já cadastrado no `POST /users` | 409 | Email already exists |
+| Usuário que já tem conta tenta criar outra | 409 | Account already exists |
+| Login com e-mail inexistente ou senha errada | 401 | Invalid credentials |
+| Rota protegida sem token, ou com token inválido ou expirado | 401 | Unauthorized |
+| Acesso negado a um usuário autenticado (reservado; nenhuma rota usa papéis hoje) | 403 | Forbidden |
+| Conta inexistente, de outro usuário (ou o id da conta caixa) | 404 | Account not found |
+| Transferência inexistente ou de que o usuário não participa | 404 | Transfer not found |
 | Origem igual ao destino | 422 | Invalid transfer |
 | Saldo insuficiente na origem | 422 | Insufficient balance |
 | Conta de origem ou destino inativa ou bloqueada | 422 | Account not active |
@@ -269,10 +356,14 @@ Todos os erros seguem o padrão **ProblemDetail** ([RFC 9457](https://www.rfc-ed
 - **Depósito pela conta caixa.** O dinheiro que entra de fora (um PIX recebido, um boleto pago) passa por uma conta interna, a conta caixa, que representa o mundo externo. Um depósito é uma transferência da conta caixa para a conta do cliente, com um débito na caixa e um crédito no cliente. A alternativa, um endpoint que só grava um crédito, foi descartada: o dinheiro surgiria sem contrapartida, quebrando a partida dobrada, e todo lançamento do ledger já pertence a uma transferência. Com a conta caixa, toda movimentação continua gerando um par de lançamentos que soma zero, e o saldo negativo da caixa mostra quanto dinheiro entrou no sistema. Em troca, a conta caixa é a única que pode ficar negativa, e clientes não podem transferir para ela nem a partir dela. A caixa é identificada pela coluna `account_type` (`CUSTOMER` ou `CASH`), existe uma só, criada por migration, e é a única conta sem CPF; o banco garante por `CHECK` que toda conta de cliente tem CPF. O tipo nunca vem da requisição: toda conta criada pela API é de cliente.
 - **Conta caixa invisível pela API.** Para quem usa a API, a conta caixa não existe: ela não aparece na listagem, e qualquer endpoint que receba o id dela (consulta, saldo, depósito e transferência, como origem ou destino) responde `404 Account not found`, exatamente como para um id inexistente. Toda checagem de existência feita a pedido de um cliente pergunta "a conta existe e é de cliente?", então não há caminho esquecido por onde a caixa escape, e a API não confirma que aquele id é especial.
 - **Regras do depósito.** O valor segue as regras da transferência e a conta de destino precisa existir (`404`) e estar ativa (`422 Account not active`). O depósito não verifica saldo, porque a origem é sempre a conta caixa, a única que pode ficar negativa. Se a conta caixa não existir no banco, é erro de configuração do sistema, não do cliente: a resposta é `500` com mensagem genérica, e o detalhe fica só no log. O depósito roda na mesma transação que grava a transferência e os dois lançamentos, como a transferência comum.
-- **Idempotência: como reconhecer o mesmo corpo.** Quando uma chave `Idempotency-Key` se repete, a API precisa saber se é uma nova tentativa da mesma transferência ou outra operação com a chave reaproveitada (`422`). O corpo não é comparado como texto, porque o mesmo pedido pode chegar com espaços, ordem de campos ou valor escrito diferente (`50` ou `50.00`), e uma nova tentativa legítima seria recusada. Em vez disso, o corpo já validado vira uma forma canônica, com o tipo da operação, os ids e o valor sempre com 2 casas (por exemplo, `TRANSFER|1|2|50.00`), e o que se guarda é o hash SHA-256 dela. O hash tem tamanho fixo, não guarda os dados da transferência junto com a chave e é comparado com uma igualdade simples. O tipo da operação entra para que, se outro endpoint passar a aceitar a chave, uma chave de depósito nunca seja confundida com uma de transferência.
+- **Idempotência: como reconhecer o mesmo corpo.** Quando uma chave `Idempotency-Key` se repete, a API precisa saber se é uma nova tentativa da mesma transferência ou outra operação com a chave reaproveitada (`422`). O corpo não é comparado como texto, porque o mesmo pedido pode chegar com espaços, ordem de campos ou valor escrito diferente (`50` ou `50.00`), e uma nova tentativa legítima seria recusada. Em vez disso, o corpo já validado vira uma forma canônica, com o tipo da operação, os ids e o valor sempre com 2 casas (por exemplo, `TRANSFER|1|2|50.00`), e o que se guarda é o hash SHA-256 dela. O id do usuário também entra na forma canônica (`TRANSFER|7|1|2|50.00`): assim, se outra pessoa enviar uma chave já usada, mesmo com o mesmo corpo, o hash não bate e a resposta é `422`, em vez de devolver a transferência de outro usuário. O hash tem tamanho fixo, não guarda os dados da transferência junto com a chave e é comparado com uma igualdade simples. O tipo da operação entra para que, se outro endpoint passar a aceitar a chave, uma chave de depósito nunca seja confundida com uma de transferência.
 - **Idempotência: onde a chave fica guardada.** Na própria tabela `transfers`, na coluna `idempotency_key`, que já tem `UNIQUE`, ao lado de uma coluna com o hash do corpo. A chave é gravada na mesma transação da transferência, e a resposta de uma repetição é a própria transferência, buscada pela chave. Quando duas requisições com a mesma chave chegam juntas, o `UNIQUE` deixa só uma gravar. Uma tabela própria de chaves seria mais genérica, guardando qualquer resposta, inclusive erros, mas exigiria mais uma tabela gravada em sincronia com a transferência; como o depósito também gera uma transferência, a coluna poderá servir aos dois (por enquanto, só a transferência exige a chave; o depósito grava a coluna vazia, e o banco garante por `CHECK` que chave e hash estão sempre juntos ou ambos vazios). O limite aceito: só transferências concluídas ficam registradas. Uma transferência recusada por regra de negócio (saldo insuficiente, conta inativa) não é gravada, então uma repetição dela é avaliada de novo e pode passar se a situação mudou. A garantia que importa continua valendo: uma transferência concluída nunca se repete. Quando duas requisições com a mesma chave chegam juntas, as duas passam pela consulta sem achar nada e tentam gravar; o `UNIQUE` recusa a segunda, que então busca a transferência gravada pela primeira e a devolve.
 - **Idempotência com o Redis fora do ar.** O Redis é só um atalho para responder repetições sem ir ao banco; a garantia é o `UNIQUE` do banco. Por isso, se o Redis não responder, a API registra um aviso no log e segue pelo banco, um pouco mais lenta, mas correta. A alternativa, recusar transferências com `503` enquanto o Redis estiver fora, derrubaria a função principal por causa de um componente opcional. Para isso funcionar: o tempo de espera do Redis é curto (500 ms, contra 60 s do padrão), já que ele responde em menos de 1 ms quando está no ar; e o Redis não entra no status geral do `/actuator/health` (`management.health.redis.enabled=false`), para um orquestrador não tirar a aplicação do ar por causa dele.
 - **Idempotência: ordem das consultas.** A orquestração fica num service próprio, `IdempotencyService`, fora da transação da transferência: primeiro o Redis (o valor guardado é `hash|id`), depois o banco pela chave, e só então a transferência é criada. A gravação no Redis acontece depois que a transação termina, para o atalho nunca apontar para uma transferência que sofreu rollback. Numa repetição, a resposta é montada a partir da transferência gravada, buscada pelo id.
+- **Usuário e conta**. O usuário é só a credencial: uma tabela `users` com e-mail (`UNIQUE`), hash da senha e data de criação. Nome e CPF continuam na conta, que é o cadastro do cliente. O login é pelo e-mail, e não pelo CPF, para não espalhar um dado sensível (LGPD) como identificador em tokens e logs. Cada usuário tem uma conta (`accounts.user_id` com `UNIQUE`): como o CPF da conta é único, permitir várias contas por usuário deixaria alguém abrir contas com o CPF de outras pessoas. A conta caixa não tem dono, e o banco garante por `CHECK` que toda conta de cliente tem um usuário e só a caixa fica sem, como já acontece com o CPF. As contas criadas antes desta mudança não têm dono, então o banco de desenvolvimento precisa ser recriado. A senha é guardada com BCrypt, que é lento de propósito e usa um salt por senha, e o login com e-mail inexistente responde igual ao de senha errada.
+- **Conta de outro usuário responde `404`**. Pedir a conta de outra pessoa responde `404 Account not found`, exatamente como para um id inexistente ou para a conta caixa. Um `403` confirmaria que aquele id existe e pertence a alguém. A checagem de existência passa de "a conta existe e é de cliente?" para "a conta existe, é de cliente e é sua?". Na transferência, só a origem precisa ser do usuário: o destino é, por natureza, a conta de outra pessoa. Pelo mesmo motivo, a consulta de uma transferência é liberada para os dois lados, origem e destino. O depósito, ao contrário, só vale para a própria conta. A listagem `GET /accounts` sai e dá lugar a `GET /accounts/me`: como cada usuário tem uma conta só, uma lista paginada voltaria sempre com 0 ou 1 item, e é pelo `/me` que o cliente descobre o id da própria conta depois do login. O `GET /accounts/{id}` continua, porque é para ele que aponta o `Location` do `POST /accounts` e porque as rotas de saldo e depósito usam o id.
+- **Segredo do token só por variável de ambiente**. O segredo vem de `JWT_SECRET`, sem valor padrão: um padrão faria a aplicação subir em produção com um segredo conhecido, então, sem a variável, ela não sobe. O token é assinado com HS256, que exige um segredo de pelo menos 32 bytes, e expira em 1 hora, sem refresh token. A emissão e a validação usam o suporte a JWT do próprio Spring Security (`oauth2-resource-server`), que já confere assinatura e expiração e responde `401`.
+- **Rotas públicas**. Só o cadastro de usuário (`POST /users`), o login (`POST /auth/login`) e o `/actuator/health` ficam abertos, além da documentação quando a OpenAPI existir. Todo o resto exige o header `Authorization: Bearer`. A API não usa sessão nem cookie, então a sessão é *stateless* e a proteção contra CSRF fica desligada.
 - **Exceções de domínio separadas da infraestrutura.** Cada domínio tem suas exceções (`model/account/exception`, `model/transfer/exception`), e só o tratador global, em `infra`, sabe traduzi-las para status HTTP.
 - **Schema controlado só pelo Flyway.** O Hibernate roda com `ddl-auto=validate`: ele confere se as entidades batem com as tabelas, mas nunca altera o banco.
 - **Id numérico sequencial.** O id da conta é `BIGINT AUTO_INCREMENT`, mais simples e eficiente como chave primária no InnoDB.
@@ -289,7 +380,7 @@ Todos os erros seguem o padrão **ProblemDetail** ([RFC 9457](https://www.rfc-ed
 - [x] Depósito pela conta caixa, invisível pela API
 - [x] Concorrência: lock pessimista das contas em ordem de id
 - [x] Idempotência com o header `Idempotency-Key` (Redis e banco)
-- [ ] Autenticação com JWT
+- [x] Autenticação com JWT: cadastro, login e acesso só à própria conta
 - [ ] Documentação OpenAPI
 - [ ] Outbox e Kafka, com um `statement-service` de extrato
 - [ ] Observabilidade com Prometheus e Grafana
